@@ -15,6 +15,19 @@ val libtorchBuilt = file("../libtorch-android").isDirectory
 // there (see README.md). Use it when it exists; on an x86_64 host the real NDK is fine.
 val ndkShim = file("../.ndk-shim")
 
+val appIdOverride = providers.gradleProperty("applicationIdOverride").orNull?.takeIf { it.isNotBlank() }
+val versionCodeOverride = providers.gradleProperty("versionCodeOverride").orNull?.toIntOrNull()
+val versionNameOverride = providers.gradleProperty("versionNameOverride").orNull?.takeIf { it.isNotBlank() }
+
+val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() && file(it).exists() }
+val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val keyAliasEnv = System.getenv("ANDROID_KEY_ALIAS")
+val keyPasswordEnv = System.getenv("ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = keystorePath != null &&
+    !keystorePassword.isNullOrBlank() &&
+    !keyAliasEnv.isNullOrBlank() &&
+    !keyPasswordEnv.isNullOrBlank()
+
 android {
     namespace = "md.thomas.openoura"
     compileSdk = 36
@@ -26,14 +39,25 @@ android {
     }
 
     defaultConfig {
-        applicationId = "md.thomas.openoura"
+        applicationId = appIdOverride ?: "md.thomas.openoura"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = versionCodeOverride ?: 1
+        versionName = versionNameOverride ?: "0.1.0"
         ndk {
             // 64-bit only, matching the iOS arm64-only slice policy.
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasEnv
+                keyPassword = keyPasswordEnv
+            }
         }
     }
 
@@ -44,7 +68,9 @@ android {
     productFlavors {
         create("lite") {
             dimension = "models"
-            applicationIdSuffix = ".lite"
+            if (appIdOverride == null) {
+                applicationIdSuffix = ".lite"
+            }
             versionNameSuffix = "-lite"
         }
         create("full") {
@@ -75,6 +101,9 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
