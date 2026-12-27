@@ -42,4 +42,20 @@ class RingSyncFormatTest {
         assertEquals("2 min", SyncEngine.fmtDuration(120.0))
         assertEquals("1.5 h", SyncEngine.fmtDuration(5400.0))
     }
+
+    @Test
+    fun `merge status reports inserted counts and flags up-to-date imports`() {
+        assertEquals(
+            "imported 120 events, 3 anchors",
+            RingSync.formatMergeStatus(120uL, 3uL, 0uL),
+        )
+        assertEquals(
+            "imported 120 events, 3 anchors, 5 readings",
+            RingSync.formatMergeStatus(120uL, 3uL, 5uL),
+        )
+        assertEquals(
+            "imported 0 events, 0 anchors (already up to date)",
+            RingSync.formatMergeStatus(0uL, 0uL, 0uL),
+        )
+    }
 }

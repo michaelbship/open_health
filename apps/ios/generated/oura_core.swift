@@ -861,6 +861,83 @@ public func FfiConverterTypeRingSession_lower(_ value: RingSession) -> UnsafeMut
 
 
 /**
+ * Counts of newly inserted rows returned by [`merge_database`].
+ */
+public struct MergeReport {
+    public var eventsInserted: UInt64
+    public var anchorsInserted: UInt64
+    public var readingsInserted: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(eventsInserted: UInt64, anchorsInserted: UInt64, readingsInserted: UInt64) {
+        self.eventsInserted = eventsInserted
+        self.anchorsInserted = anchorsInserted
+        self.readingsInserted = readingsInserted
+    }
+}
+
+
+
+extension MergeReport: Equatable, Hashable {
+    public static func ==(lhs: MergeReport, rhs: MergeReport) -> Bool {
+        if lhs.eventsInserted != rhs.eventsInserted {
+            return false
+        }
+        if lhs.anchorsInserted != rhs.anchorsInserted {
+            return false
+        }
+        if lhs.readingsInserted != rhs.readingsInserted {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(eventsInserted)
+        hasher.combine(anchorsInserted)
+        hasher.combine(readingsInserted)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMergeReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MergeReport {
+        return
+            try MergeReport(
+                eventsInserted: FfiConverterUInt64.read(from: &buf), 
+                anchorsInserted: FfiConverterUInt64.read(from: &buf), 
+                readingsInserted: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MergeReport, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.eventsInserted, into: &buf)
+        FfiConverterUInt64.write(value.anchorsInserted, into: &buf)
+        FfiConverterUInt64.write(value.readingsInserted, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMergeReport_lift(_ buf: RustBuffer) throws -> MergeReport {
+    return try FfiConverterTypeMergeReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMergeReport_lower(_ value: MergeReport) -> RustBuffer {
+    return FfiConverterTypeMergeReport.lower(value)
+}
+
+
+/**
  * What a successful [`RingSession::pair`] installed.
  *
  * `key_hex` is the ONLY copy of the ring's auth key: the ring stores it but never
@@ -1559,6 +1636,23 @@ public func hourlyHrJson(dbPath: String, tzOffset: Int64, days: UInt32) -> Strin
 })
 }
 /**
+ * Atomically merge ring history (`events`, `phone_anchors`, `readings`, and any
+ * missing `device` metadata) from `src_db_path` into `dest_db_path`.
+ *
+ * Duplicates are ignored, so re-importing the same backup is idempotent. Existing
+ * `device` rows and the entire `sync_state` table in `dest_db_path` are NEVER
+ * overwritten, so importing a historical database cannot clobber a live ring's
+ * `sync_state.next_cursor`.
+ */
+public func mergeDatabase(destDbPath: String, srcDbPath: String)throws  -> MergeReport {
+    return try  FfiConverterTypeMergeReport.lift(try rustCallWithError(FfiConverterTypeSyncError.lift) {
+    uniffi_oura_core_fn_func_merge_database(
+        FfiConverterString.lower(destDbPath),
+        FfiConverterString.lower(srcDbPath),$0
+    )
+})
+}
+/**
  * A lightweight, model-free summary (device + data-health only) — kept as a fast
  * path / fallback. Returns `{ serials, device, event_counts, total_events, raw_events, decoded_events }`.
  */
@@ -1652,6 +1746,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_func_hourly_hr_json() != 21410) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_func_merge_database() != 53309) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_func_quick_summary_json() != 3685) {

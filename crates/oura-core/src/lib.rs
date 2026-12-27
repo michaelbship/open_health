@@ -61,6 +61,256 @@ pub fn hourly_hr_json(db_path: String, tz_offset: i64, days: u32) -> String {
     }
 }
 
+/// Counts of newly inserted rows returned by [`merge_database`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MergeReport {
+    pub events_inserted: u64,
+    pub anchors_inserted: u64,
+    pub readings_inserted: u64,
+}
+
+/// Atomically merge ring history (`events`, `phone_anchors`, `readings`, and any
+/// missing `device` metadata) from `src_db_path` into `dest_db_path`.
+///
+/// Duplicates are ignored, so re-importing the same backup is idempotent. Existing
+/// `device` rows and the entire `sync_state` table in `dest_db_path` are NEVER
+/// overwritten, so importing a historical database cannot clobber a live ring's
+/// `sync_state.next_cursor`.
+#[uniffi::export]
+pub fn merge_database(dest_db_path: String, src_db_path: String) -> Result<MergeReport, SyncError> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::Duration;
+
+    let src_path = Path::new(&src_db_path);
+    if !src_path.is_file() {
+        return Err(SyncError::Failed(format!(
+            "source database does not exist: {src_db_path}"
+        )));
+    }
+
+    let dest_path = Path::new(&dest_db_path);
+    if let (Ok(src_canon), Ok(dest_canon)) = (src_path.canonicalize(), dest_path.canonicalize()) {
+        if src_canon == dest_canon {
+            return Err(SyncError::Failed(
+                "source and destination databases are the same file".into(),
+            ));
+        }
+    }
+
+    // Validate the source file before creating or touching dest_db_path so a corrupt
+    // or unrelated file never leaves an empty DB behind or damages existing data.
+    {
+        let src_conn = Connection::open_with_flags(
+            src_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| SyncError::Failed(format!("opening source database {src_db_path}: {e}")))?;
+        src_conn
+            .busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| SyncError::Failed(format!("configuring source database: {e}")))?;
+
+        let has_events: bool = src_conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| {
+                SyncError::Failed(format!("source file is not a valid SQLite database: {e}"))
+            })?
+            .unwrap_or(false);
+        if !has_events {
+            return Err(SyncError::Failed(
+                "source database does not contain an 'events' table".into(),
+            ));
+        }
+
+        let mut stmt = src_conn
+            .prepare("PRAGMA table_info(events)")
+            .map_err(|e| SyncError::Failed(format!("reading source schema: {e}")))?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| SyncError::Failed(format!("reading source columns: {e}")))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| SyncError::Failed(format!("reading source columns: {e}")))?;
+        for required in [
+            "serial",
+            "tag",
+            "name",
+            "ring_timestamp",
+            "body",
+            "decoded_json",
+            "captured_unix",
+        ] {
+            if !cols.contains(required) {
+                return Err(SyncError::Failed(format!(
+                    "source 'events' table is missing required column '{required}'"
+                )));
+            }
+        }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SyncError::Failed(format!(
+                    "creating destination directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+
+    // Ensure destination exists with the full current schema (tables, indexes,
+    // events_with_anchors view, store_meta, WAL mode, 0600 permissions).
+    {
+        let _store = Store::open(dest_path)
+            .map_err(|e| SyncError::Failed(format!("initializing destination database: {e}")))?;
+    }
+
+    let mut conn = Connection::open(dest_path)
+        .map_err(|e| SyncError::Failed(format!("opening destination database: {e}")))?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| SyncError::Failed(format!("configuring destination database: {e}")))?;
+    conn.execute_batch("PRAGMA synchronous=FULL;")
+        .map_err(|e| SyncError::Failed(format!("configuring destination durability: {e}")))?;
+
+    conn.execute("ATTACH DATABASE ?1 AS src", [&src_db_path])
+        .map_err(|e| SyncError::Failed(format!("attaching source database: {e}")))?;
+
+    let merge_result = (|| -> Result<MergeReport, SyncError> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| SyncError::Failed(format!("starting merge transaction: {e}")))?;
+
+        let events_inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO main.events \
+                 (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+                 SELECT serial, tag, name, ring_timestamp, body, decoded_json, captured_unix \
+                 FROM src.events",
+                [],
+            )
+            .map_err(|e| SyncError::Failed(format!("merging events: {e}")))?
+            as u64;
+
+        let anchors_inserted = if attached_table_exists(&tx, "phone_anchors")
+            .map_err(|e| SyncError::Failed(format!("checking phone_anchors table: {e}")))?
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO main.phone_anchors \
+                 (serial, ring_timestamp, unix_time, captured_unix) \
+                 SELECT serial, ring_timestamp, unix_time, captured_unix \
+                 FROM src.phone_anchors",
+                [],
+            )
+            .map_err(|e| SyncError::Failed(format!("merging phone_anchors: {e}")))?
+                as u64
+        } else {
+            0
+        };
+
+        let readings_inserted = if attached_table_exists(&tx, "readings")
+            .map_err(|e| SyncError::Failed(format!("checking readings table: {e}")))?
+        {
+            tx.execute(
+                "INSERT INTO main.readings (serial, kind, value, unit, captured_unix) \
+                 SELECT s.serial, s.kind, s.value, MAX(s.unit), s.captured_unix \
+                 FROM src.readings s \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM main.readings m \
+                     WHERE m.serial = s.serial \
+                       AND m.kind = s.kind \
+                       AND m.value = s.value \
+                       AND m.captured_unix = s.captured_unix \
+                 ) \
+                 GROUP BY s.serial, s.kind, s.value, s.captured_unix",
+                [],
+            )
+            .map_err(|e| SyncError::Failed(format!("merging readings: {e}")))?
+                as u64
+        } else {
+            0
+        };
+
+        // Never overwrite existing device metadata or sync_state — only add metadata
+        // for historical ring serials not already present in main.device.
+        if attached_table_exists(&tx, "device")
+            .map_err(|e| SyncError::Failed(format!("checking device table: {e}")))?
+        {
+            let has_product_code = attached_column_exists(&tx, "device", "product_code")
+                .map_err(|e| SyncError::Failed(format!("checking device columns: {e}")))?;
+            if has_product_code {
+                tx.execute(
+                    "INSERT OR IGNORE INTO main.device \
+                     (serial, hardware_id, firmware, api_version, mac, updated_unix, product_code) \
+                     SELECT serial, hardware_id, firmware, api_version, mac, updated_unix, product_code \
+                     FROM src.device",
+                    [],
+                )
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO main.device \
+                     (serial, hardware_id, firmware, api_version, mac, updated_unix) \
+                     SELECT serial, hardware_id, firmware, api_version, mac, updated_unix \
+                     FROM src.device",
+                    [],
+                )
+            }
+            .map_err(|e| SyncError::Failed(format!("merging device metadata: {e}")))?;
+        }
+
+        tx.commit()
+            .map_err(|e| SyncError::Failed(format!("committing merged database: {e}")))?;
+
+        Ok(MergeReport {
+            events_inserted,
+            anchors_inserted,
+            readings_inserted,
+        })
+    })();
+
+    let detach_result = conn
+        .execute("DETACH DATABASE src", [])
+        .map_err(|e| SyncError::Failed(format!("detaching source database: {e}")));
+
+    match (merge_result, detach_result) {
+        (Ok(report), Ok(_)) => Ok(report),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+fn attached_table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn attached_column_exists(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA src.table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Write a clean single-file copy of the database to `dest_path` — the export half of
 /// backup/restore.
 ///
@@ -1318,6 +1568,344 @@ mod raw_event_tests {
         assert!(matches!(err, SyncError::Storage { checkpoint: 202, .. }), "{err:?}");
         // Cursor in SQLite must still be 202 (batch 1), NOT 204 (batch 2)!
         assert_eq!(store2.lock().unwrap().cursor("S1").unwrap(), 202);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "oura-core-merge-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_sample_store(path: &std::path::Path, serial: &str, firmware: &str, cursor: u32) {
+        let store = Store::open(path).unwrap();
+        let info = oura_protocol::device::DeviceInfo {
+            api_version: "1.0.0".into(),
+            firmware_version: firmware.into(),
+            bootloader_version: "1.0.0".into(),
+            bt_stack_version: "1.0.0".into(),
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+        };
+        store.upsert_device(serial, Some("hw-1"), Some(&info)).unwrap();
+        store.set_cursor(serial, cursor).unwrap();
+        store.insert_phone_anchor(serial, 50_000, 1_780_000_000).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             VALUES (?1, 96, 'ibi_event', 25000, X'010203', '{\"ibi_ms\":[800]}', 1780000010)",
+            [serial],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             VALUES (?1, 70, 'temp_event', 26000, X'040506', '{\"temps_c\":[34.8]}', 1780000020)",
+            [serial],
+        )
+        .unwrap();
+        // Insert two identical readings to verify intra-source deduplication too.
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO readings (serial, kind, value, unit, captured_unix) \
+                 VALUES (?1, 'battery_percent', 85.0, '%', 1780000030)",
+                [serial],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_database_into_empty_dest_creates_valid_store_and_inserts_rows() {
+        let dir = temp_test_dir("empty-dest");
+        let src = dir.join("src.db");
+        let dest = dir.join("nested").join("oura.db");
+        seed_sample_store(&src, "RING4_HIST", "2.9.0", 9999);
+
+        let report = merge_database(
+            dest.to_string_lossy().into(),
+            src.to_string_lossy().into(),
+        )
+        .expect("merge into empty dest");
+        assert_eq!(
+            report,
+            MergeReport {
+                events_inserted: 2,
+                anchors_inserted: 1,
+                readings_inserted: 1,
+            }
+        );
+
+        assert!(database_integrity(dest.to_string_lossy().into())
+            .expect("integrity")
+            .contains("ok"));
+
+        let store = Store::open_read_only(&dest).unwrap();
+        // 2 events + 1 phone anchor surfaced through events_with_anchors
+        assert_eq!(store.decoded_events().unwrap().len(), 3);
+        // Historical sync_state must NOT be imported into dest
+        assert_eq!(store.cursor("RING4_HIST").unwrap(), 0);
+        let device = store.device_info().unwrap().expect("device metadata merged");
+        assert_eq!(device.0, "RING4_HIST");
+        assert_eq!(device.2, "2.9.0");
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_database_is_idempotent_on_repeat() {
+        let dir = temp_test_dir("idempotent");
+        let src = dir.join("src.db");
+        let dest = dir.join("dest.db");
+        seed_sample_store(&src, "RING4_HIST", "2.9.0", 500);
+
+        let first = merge_database(
+            dest.to_string_lossy().into(),
+            src.to_string_lossy().into(),
+        )
+        .expect("first merge");
+        assert_eq!(first.events_inserted, 2);
+        assert_eq!(first.anchors_inserted, 1);
+        assert_eq!(first.readings_inserted, 1);
+
+        let second = merge_database(
+            dest.to_string_lossy().into(),
+            src.to_string_lossy().into(),
+        )
+        .expect("second merge");
+        assert_eq!(
+            second,
+            MergeReport {
+                events_inserted: 0,
+                anchors_inserted: 0,
+                readings_inserted: 0,
+            }
+        );
+
+        let conn = rusqlite::Connection::open(&dest).unwrap();
+        let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        let anchors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM phone_anchors", [], |r| r.get(0))
+            .unwrap();
+        let readings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((events, anchors, readings), (2, 1, 1));
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_database_preserves_live_sync_cursor_and_device_row() {
+        let dir = temp_test_dir("preserve-live");
+        let dest = dir.join("live.db");
+        let src = dir.join("historical.db");
+
+        // Set up an active live Ring 5 store with next_cursor = 4730.
+        {
+            let store = Store::open(&dest).unwrap();
+            let info = oura_protocol::device::DeviceInfo {
+                api_version: "2.0.0".into(),
+                firmware_version: "3.2.0".into(),
+                bootloader_version: "1.0.0".into(),
+                bt_stack_version: "1.0.0".into(),
+                mac: "11:22:33:44:55:66".into(),
+            };
+            store.upsert_device("RING5_LIVE", Some("hw-5"), Some(&info)).unwrap();
+            store.set_cursor("RING5_LIVE", 4730).unwrap();
+            drop(store);
+            let conn = rusqlite::Connection::open(&dest).unwrap();
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+                 VALUES ('RING5_LIVE', 96, 'ibi_event', 4700, X'AA', '{\"ibi_ms\":[750]}', 1790000000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Source DB has BOTH a stale row for RING5_LIVE (old firmware + cursor 100)
+        // AND a separate historical ring RING4_HIST.
+        seed_sample_store(&src, "RING4_HIST", "2.9.0", 8888);
+        {
+            let conn = rusqlite::Connection::open(&src).unwrap();
+            conn.execute(
+                "INSERT INTO device (serial, hardware_id, firmware, api_version, mac, updated_unix) \
+                 VALUES ('RING5_LIVE', 'hw-stale', '3.0.0-stale', '1.0', '00:00:00:00:00:00', 1700000000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_state (serial, next_cursor, last_sync_unix) \
+                 VALUES ('RING5_LIVE', 100, 1700000000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let report = merge_database(
+            dest.to_string_lossy().into(),
+            src.to_string_lossy().into(),
+        )
+        .expect("merge into live db");
+        assert_eq!(report.events_inserted, 2);
+        assert_eq!(report.anchors_inserted, 1);
+        assert_eq!(report.readings_inserted, 1);
+
+        let store = Store::open_read_only(&dest).unwrap();
+        assert_eq!(store.cursor("RING5_LIVE").unwrap(), 4730);
+        assert_eq!(store.cursor("RING4_HIST").unwrap(), 0);
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&dest).unwrap();
+        let live_fw: String = conn
+            .query_row("SELECT firmware FROM device WHERE serial = 'RING5_LIVE'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_fw, "3.2.0");
+        let hist_fw: String = conn
+            .query_row("SELECT firmware FROM device WHERE serial = 'RING4_HIST'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hist_fw, "2.9.0");
+        let total_events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_events, 3);
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_database_rejects_garbage_and_invalid_sources_without_damaging_dest() {
+        let dir = temp_test_dir("garbage");
+        let dest = dir.join("live.db");
+        let garbage = dir.join("not-a-db.bin");
+        let unrelated = dir.join("other.db");
+        let fresh_dest = dir.join("never-created.db");
+
+        seed_sample_store(&dest, "RING5_LIVE", "3.2.0", 4730);
+        std::fs::write(&garbage, b"this is definitely not a sqlite database").unwrap();
+        {
+            let conn = rusqlite::Connection::open(&unrelated).unwrap();
+            conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", [])
+                .unwrap();
+        }
+
+        let err = merge_database(
+            dest.to_string_lossy().into(),
+            garbage.to_string_lossy().into(),
+        )
+        .expect_err("garbage file must fail");
+        assert!(matches!(err, SyncError::Failed(_)), "{err:?}");
+
+        let err2 = merge_database(
+            dest.to_string_lossy().into(),
+            unrelated.to_string_lossy().into(),
+        )
+        .expect_err("unrelated sqlite db must fail");
+        assert!(matches!(err2, SyncError::Failed(_)), "{err2:?}");
+
+        // Rejecting on a fresh install must not leave behind an empty destination DB.
+        let err3 = merge_database(
+            fresh_dest.to_string_lossy().into(),
+            garbage.to_string_lossy().into(),
+        )
+        .expect_err("garbage into fresh dest must fail");
+        assert!(matches!(err3, SyncError::Failed(_)), "{err3:?}");
+        assert!(!fresh_dest.exists());
+
+        // Existing destination DB must remain intact.
+        assert!(database_integrity(dest.to_string_lossy().into())
+            .expect("integrity")
+            .contains("ok"));
+        let store = Store::open_read_only(&dest).unwrap();
+        assert_eq!(store.cursor("RING5_LIVE").unwrap(), 4730);
+        assert_eq!(store.decoded_events().unwrap().len(), 3);
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_database_handles_legacy_schema_and_backup_round_trip() {
+        let dir = temp_test_dir("legacy-and-backup");
+        let legacy = dir.join("legacy.db");
+        let dest = dir.join("dest.db");
+        let exported = dir.join("exported.db");
+        let restored = dir.join("restored.db");
+
+        // Legacy schema: only `events` and 6-column `device` (no product_code,
+        // no phone_anchors, no readings).
+        {
+            let conn = rusqlite::Connection::open(&legacy).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE device ( \
+                     serial TEXT PRIMARY KEY, hardware_id TEXT, firmware TEXT, \
+                     api_version TEXT, mac TEXT, updated_unix INTEGER NOT NULL \
+                 ); \
+                 CREATE TABLE events ( \
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, serial TEXT NOT NULL, \
+                     tag INTEGER NOT NULL, name TEXT NOT NULL, ring_timestamp INTEGER NOT NULL, \
+                     body BLOB NOT NULL, decoded_json TEXT, captured_unix INTEGER NOT NULL, \
+                     UNIQUE(serial, tag, ring_timestamp, body) \
+                 ); \
+                 INSERT INTO device VALUES ('LEGACY1', 'hw0', '1.0', '1.0', '00:11', 1700000000); \
+                 INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+                 VALUES ('LEGACY1', 96, 'ibi_event', 100, X'01', '{\"ibi_ms\":[820]}', 1700000001);",
+            )
+            .unwrap();
+        }
+
+        let report = merge_database(
+            dest.to_string_lossy().into(),
+            legacy.to_string_lossy().into(),
+        )
+        .expect("merge legacy db");
+        assert_eq!(
+            report,
+            MergeReport {
+                events_inserted: 1,
+                anchors_inserted: 0,
+                readings_inserted: 0,
+            }
+        );
+
+        // Same-file merge must be rejected cleanly without corrupting dest.
+        let same_err = merge_database(
+            dest.to_string_lossy().into(),
+            dest.to_string_lossy().into(),
+        )
+        .expect_err("same-file merge must fail");
+        assert!(matches!(same_err, SyncError::Failed(_)), "{same_err:?}");
+
+        // Round-trip: backup_database (VACUUM INTO) -> merge_database into fresh restored DB
+        // (including when the exported backup file is read-only on disk).
+        let bytes = backup_database(
+            dest.to_string_lossy().into(),
+            exported.to_string_lossy().into(),
+        )
+        .expect("backup_database");
+        assert!(bytes > 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exported, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        let restored_report = merge_database(
+            restored.to_string_lossy().into(),
+            exported.to_string_lossy().into(),
+        )
+        .expect("merge exported backup");
+        assert_eq!(restored_report.events_inserted, 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

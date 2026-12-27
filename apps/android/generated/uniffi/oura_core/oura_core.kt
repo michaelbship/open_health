@@ -799,6 +799,8 @@ internal open class UniffiVTableCallbackInterfaceSyncProgressListener(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -853,6 +855,8 @@ internal interface UniffiLib : Library {
     fun uniffi_oura_core_fn_func_export_database(`dbPath`: RustBuffer.ByValue,`outPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_oura_core_fn_func_hourly_hr_json(`dbPath`: RustBuffer.ByValue,`tzOffset`: Long,`days`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_oura_core_fn_func_merge_database(`destDbPath`: RustBuffer.ByValue,`srcDbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_oura_core_fn_func_quick_summary_json(`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -988,6 +992,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_oura_core_checksum_func_hourly_hr_json(
     ): Short
+    fun uniffi_oura_core_checksum_func_merge_database(
+    ): Short
     fun uniffi_oura_core_checksum_func_quick_summary_json(
     ): Short
     fun uniffi_oura_core_checksum_func_research_export(
@@ -1048,6 +1054,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_func_hourly_hr_json() != 21410.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_oura_core_checksum_func_merge_database() != 53309.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_func_quick_summary_json() != 3685.toShort()) {
@@ -1889,6 +1898,45 @@ public object FfiConverterTypeRingSession: FfiConverter<RingSession, Pointer> {
 
 
 /**
+ * Counts of newly inserted rows returned by [`merge_database`].
+ */
+data class MergeReport (
+    var `eventsInserted`: kotlin.ULong, 
+    var `anchorsInserted`: kotlin.ULong, 
+    var `readingsInserted`: kotlin.ULong
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMergeReport: FfiConverterRustBuffer<MergeReport> {
+    override fun read(buf: ByteBuffer): MergeReport {
+        return MergeReport(
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MergeReport) = (
+            FfiConverterULong.allocationSize(value.`eventsInserted`) +
+            FfiConverterULong.allocationSize(value.`anchorsInserted`) +
+            FfiConverterULong.allocationSize(value.`readingsInserted`)
+    )
+
+    override fun write(value: MergeReport, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`eventsInserted`, buf)
+            FfiConverterULong.write(value.`anchorsInserted`, buf)
+            FfiConverterULong.write(value.`readingsInserted`, buf)
+    }
+}
+
+
+
+/**
  * What a successful [`RingSession::pair`] installed.
  *
  * `key_hex` is the ONLY copy of the ring's auth key: the ring stores it but never
@@ -2456,6 +2504,25 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_oura_core_fn_func_hourly_hr_json(
         FfiConverterString.lower(`dbPath`),FfiConverterLong.lower(`tzOffset`),FfiConverterUInt.lower(`days`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Atomically merge ring history (`events`, `phone_anchors`, `readings`, and any
+         * missing `device` metadata) from `src_db_path` into `dest_db_path`.
+         *
+         * Duplicates are ignored, so re-importing the same backup is idempotent. Existing
+         * `device` rows and the entire `sync_state` table in `dest_db_path` are NEVER
+         * overwritten, so importing a historical database cannot clobber a live ring's
+         * `sync_state.next_cursor`.
+         */
+    @Throws(SyncException::class) fun `mergeDatabase`(`destDbPath`: kotlin.String, `srcDbPath`: kotlin.String): MergeReport {
+            return FfiConverterTypeMergeReport.lift(
+    uniffiRustCallWithError(SyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_oura_core_fn_func_merge_database(
+        FfiConverterString.lower(`destDbPath`),FfiConverterString.lower(`srcDbPath`),_status)
 }
     )
     }
