@@ -13,4 +13,5 @@ The measure of success is this list shrinking as upstream merges PRs.
 | `fix/android-health-connect-permissions` | Declare Health Connect `<uses-permission>` entries in `AndroidManifest.xml`, launch `PermissionController` in `AppNav.kt`, and only cache export fingerprint after actual writes | waiting (ready to PR upstream) |
 | `fix/ble-redact-auth-key-log` | Redact `0x24` `set_auth_key` frames from Android BLE send diagnostics | waiting (ready to PR upstream) |
 | `feat/auto-enable-ring-sensors` | Enable default measurement features (`daytime_hr`, `exercise_hr`, `spo2`, `real_steps`, `cva_ppg`) when OFF during `pair()` and `sync()` | waiting (ready to PR upstream) |
+| `feat/android-db-import-export` | Atomic `merge_database` FFI in `oura-core` + Android `SyncScreen` SAF export/import-merge UI with DB lock | waiting (ready to PR upstream) |
 | `LOCAL-PATCHES.md` | This release-line ledger | deliberately local |
