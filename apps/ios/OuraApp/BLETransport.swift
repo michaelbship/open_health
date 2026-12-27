@@ -252,7 +252,13 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         guard active, !closed, self.peripheral == nil else { return }
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? ""
-        let advServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
+            + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+        let mfrData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let hasOuraCompanyID: Bool = {
+            guard let d = mfrData, d.count >= 2 else { return false }
+            return d[d.startIndex] == 0xB2 && d[d.startIndex + 1] == 0x02
+        }()
         // Ring 5 also has a charging case advertising an Oura-looking name and its own
         // charger service. Do not connect to it: it can win the scan race, expose a
         // confusing GATT surface, and then reject the ring auth key.
@@ -263,17 +269,18 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             let adKey = "\(peripheral.identifier.uuidString)|case|\(advName)"
             if loggedAds.insert(adKey).inserted {
                 let svc = advServices.map(\.uuidString).joined(separator: ",")
-                let mfr = (advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)?.hexString ?? "–"
+                let mfr = mfrData?.hexString ?? "–"
                 let conn = advertisementData[CBAdvertisementDataIsConnectable] as? Bool
-                dlog("scan", "saw charging case '\(advName.isEmpty ? "<no name>" : advName)' id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) services=[\(svc)] mfr=\(mfr) connectable=\(conn.map(String.init) ?? "?"); waiting for the ring")
+                dlog("ble", "saw charging case '\(advName.isEmpty ? "<no name>" : advName)' id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) services=[\(svc)] mfr=\(mfr) connectable=\(conn.map(String.init) ?? "?"); waiting for the ring")
             }
             return
         }
 
-        // A ring advertises the proprietary Oura service UUID; accept on that even
-        // when the name is missing (the name lives in the scan response, which a worn
-        // ring may not have answered yet). Name match covers factory-reset shapes.
+        // A ring advertises the proprietary Oura service UUID or Oura's Bluetooth SIG
+        // company ID (0x02B2) in manufacturer data (matching desktop oura-link); accept
+        // on either even when the local name is absent after a factory reset.
         let isRing = advServices.contains(RingUUID.service)
+            || hasOuraCompanyID
             || (!advName.isEmpty && lowerName.contains(nameContains.lowercased()))
         if !isRing {
             // count distinct non-ring devices as radio liveness proof; log the first
@@ -289,17 +296,20 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         }
         // full advertisement dump, once per (device, name) so allow-duplicates doesn't
         // flood the transcript but a late-arriving scan-response name still shows up.
-        let adKey = "\(peripheral.identifier.uuidString)|\(advName)"
+        let conn = advertisementData[CBAdvertisementDataIsConnectable] as? Bool
+        let adKey = "\(peripheral.identifier.uuidString)|\(advName)|\(conn.map(String.init) ?? "?")"
         if loggedAds.insert(adKey).inserted {
             let svc = advServices.map(\.uuidString).joined(separator: ",")
-            let mfr = (advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)?.hexString ?? "–"
-            let conn = advertisementData[CBAdvertisementDataIsConnectable] as? Bool
-            dlog("scan", "saw '\(advName.isEmpty ? "<no name>" : advName)' id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) services=[\(svc)] mfr=\(mfr) connectable=\(conn.map(String.init) ?? "?")")
+            let mfr = mfrData?.hexString ?? "–"
+            dlog("ble", "saw '\(advName.isEmpty ? "<no name>" : advName)' id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) services=[\(svc)] mfr=\(mfr) connectable=\(conn.map(String.init) ?? "?")")
+        }
+        if conn == false {
+            return
         }
         if excludedPeripheralIDs.contains(peripheral.identifier) {
             let skipKey = "\(peripheral.identifier.uuidString)|excluded"
             if loggedAds.insert(skipKey).inserted {
-                dlog("scan", "skipping excluded ring id=\(peripheral.identifier.uuidString.suffix(12)) (rejected auth key earlier this run)")
+                dlog("ble", "skipping excluded ring id=\(peripheral.identifier.uuidString.suffix(12)) (rejected auth key earlier this run)")
             }
             return
         }
@@ -310,7 +320,17 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
            Date().timeIntervalSince(started) < 4.0 {
             let waitKey = "\(peripheral.identifier.uuidString)|wait-preferred"
             if loggedAds.insert(waitKey).inserted {
-                dlog("scan", "deferring non-preferred ring id=\(peripheral.identifier.uuidString.suffix(12)) briefly to let preferred ring \(preferred.uuidString.suffix(12)) answer")
+                dlog("ble", "deferring non-preferred ring id=\(peripheral.identifier.uuidString.suffix(12)) briefly to let preferred ring \(preferred.uuidString.suffix(12)) answer")
+            }
+            return
+        }
+        if preferredPeripheralID == nil,
+           RSSI.intValue < -68,
+           let started = scanStartedAt,
+           Date().timeIntervalSince(started) < 5.0 {
+            let weakKey = "\(peripheral.identifier.uuidString)|wait-closer"
+            if loggedAds.insert(weakKey).inserted {
+                dlog("ble", "deferring weak ring id=\(peripheral.identifier.uuidString.suffix(12)) rssi=\(RSSI) for 5s in case a closer ring answers")
             }
             return
         }

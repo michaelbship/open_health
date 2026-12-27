@@ -87,6 +87,7 @@ sealed class BleError(message: String) : Exception(message) {
 class BleTransport(
     private val context: Context,
     private val nameContains: String = "Oura",
+    private val preferBonded: Boolean = true,
 ) {
     private val manager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?
@@ -144,8 +145,13 @@ class BleTransport(
     private var triedBonded = false
     private var scanFallbackUsed = false
     private var subscribeRetries = 0
+    private var scanStartedAtMs = 0L
 
     companion object {
+        /** Bluetooth SIG company identifier of Oura Health Oy (matches desktop oura-link). */
+        private const val OURA_COMPANY_ID = 0x02B2
+        private const val PROXIMITY_RSSI_THRESHOLD = -68
+        private const val PROXIMITY_DEFER_MS = 5_000L
         private const val HISTORY_FLUSH_BYTES = 32 * 1024
 
         /** The legacy writeDescriptor returns only a boolean; this stands in for `false`. */
@@ -263,7 +269,7 @@ class BleTransport(
             // is hopeless in exactly the common case. Android lets us address it directly
             // instead, which is what the official app does. iOS reaches for
             // retrievePeripherals(withIdentifiers:) for the same reason.
-            val bonded = bondedRing()
+            val bonded = if (preferBonded) bondedRing() else null
             if (bonded != null) {
                 log("ble", "bonded ring '${bonded.safeName()}' ${bonded.address} — connecting directly")
                 synchronized(lock) {
@@ -323,7 +329,10 @@ class BleTransport(
             finishConnect(Result.failure(BleError.PoweredOff))
             return
         }
-        synchronized(lock) { stage = "scanning — no ring advertisement seen yet" }
+        synchronized(lock) {
+            scanStartedAtMs = System.currentTimeMillis()
+            stage = "scanning — no ring advertisement seen yet"
+        }
         log("ble", "scanning (unfiltered, all matches) — matching service ${RingUuid.service}")
         // UNFILTERED scan, matching done in onScanResult: an OS-side service filter
         // reports nothing when the ring isn't advertising, which is indistinguishable
@@ -367,6 +376,8 @@ class BleTransport(
             val record = result.scanRecord
             val advName = record?.deviceName ?: runCatching { device.name }.getOrNull() ?: ""
             val advServices = record?.serviceUuids?.map { it.uuid } ?: emptyList()
+            val mfrData = record?.getManufacturerSpecificData(OURA_COMPANY_ID)
+            val hasOuraCompanyId = mfrData != null
             val lowerName = advName.lowercase()
 
             // Ring 5 also has a charging case advertising an Oura-looking name and its own
@@ -377,19 +388,22 @@ class BleTransport(
             if (isChargingCase) {
                 val key = "${device.address}|case|$advName"
                 if (synchronized(lock) { loggedAds.add(key) }) {
+                    val mfrHex = mfrData?.joinToString("") { "%02x".format(it) } ?: "–"
                     log(
-                        "scan",
+                        "ble",
                         "saw charging case '${advName.ifEmpty { "<no name>" }}' " +
-                            "id=${device.address} rssi=${result.rssi} — waiting for the ring"
+                            "id=${device.address} rssi=${result.rssi} mfr=$mfrHex " +
+                            "connectable=${result.isConnectable} — waiting for the ring"
                     )
                 }
                 return
             }
 
-            // A ring advertises the proprietary Oura service UUID; accept on that even
-            // when the name is missing (the name lives in the scan response, which a worn
-            // ring may not have answered yet). Name match covers factory-reset shapes.
+            // A ring advertises the proprietary Oura service UUID or Oura's Bluetooth SIG
+            // company ID (0x02B2) in manufacturer data (matching desktop oura-link); accept
+            // on either even when the local name is absent after a factory reset.
             val isRing = advServices.contains(RingUuid.service) ||
+                hasOuraCompanyId ||
                 (advName.isNotEmpty() && lowerName.contains(nameContains.lowercase()))
             if (!isRing) {
                 // Count distinct non-ring devices as radio liveness proof; log the first
@@ -408,14 +422,30 @@ class BleTransport(
                 return
             }
 
-            val adKey = "${device.address}|$advName"
+            val adKey = "${device.address}|$advName|${result.isConnectable}"
             if (synchronized(lock) { loggedAds.add(adKey) }) {
                 val svc = advServices.joinToString(",")
+                val mfrHex = mfrData?.joinToString("") { "%02x".format(it) } ?: "–"
                 log(
-                    "scan",
+                    "ble",
                     "saw '${advName.ifEmpty { "<no name>" }}' id=${device.address} " +
-                        "rssi=${result.rssi} services=[$svc] connectable=${result.isConnectable}"
+                        "rssi=${result.rssi} services=[$svc] mfr=$mfrHex " +
+                        "connectable=${result.isConnectable}"
                 )
+            }
+            if (!result.isConnectable) return
+
+            val elapsed = synchronized(lock) { System.currentTimeMillis() - scanStartedAtMs }
+            if (result.rssi < PROXIMITY_RSSI_THRESHOLD && elapsed < PROXIMITY_DEFER_MS) {
+                val weakKey = "${device.address}|wait-closer"
+                if (synchronized(lock) { loggedAds.add(weakKey) }) {
+                    log(
+                        "ble",
+                        "deferring weak ring id=${device.address} rssi=${result.rssi} " +
+                            "for ${PROXIMITY_DEFER_MS / 1000}s in case a closer ring answers"
+                    )
+                }
+                return
             }
 
             stopScan()
