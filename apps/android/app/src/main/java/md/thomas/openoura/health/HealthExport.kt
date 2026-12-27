@@ -82,9 +82,10 @@ object HealthExport {
         if (Prefs.of(context).getString(Prefs.HEALTH_EXPORT_FP, null) == fp) return
         scope.launch {
             try {
-                write(context, summary)
-                Prefs.of(context).edit().putString(Prefs.HEALTH_EXPORT_FP, fp).apply()
-                log("health", "exported summary fp=$fp")
+                if (write(context, summary)) {
+                    Prefs.of(context).edit().putString(Prefs.HEALTH_EXPORT_FP, fp).apply()
+                    log("health", "exported summary fp=$fp")
+                }
             } catch (e: Throwable) {
                 // A health-export failure must never break the app's own rendering.
                 log("health", "export failed: ${e.message}")
@@ -92,12 +93,12 @@ object HealthExport {
         }
     }
 
-    private suspend fun write(context: Context, summary: Summary) {
+    private suspend fun write(context: Context, summary: Summary): Boolean {
         val client = HealthConnectClient.getOrCreate(context)
         val granted = client.permissionController.getGrantedPermissions()
         if (!granted.containsAll(permissions.filter { it.contains("WRITE") })) {
             log("health", "write permissions not granted — skipping export")
-            return
+            return false
         }
 
         val records = ArrayList<androidx.health.connect.client.records.Record>()
@@ -195,10 +196,11 @@ object HealthExport {
             }
         }
 
-        if (records.isEmpty()) return
+        if (records.isEmpty()) return true
         // insertRecords upserts on clientRecordId, so a re-export replaces rather than
         // duplicates — the same contract as HealthKit's sync identifier.
         client.insertRecords(records)
+        return true
     }
 
     /** Delete everything this app wrote. */

@@ -1,6 +1,8 @@
 package md.thomas.openoura.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.health.connect.client.PermissionController
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -48,6 +50,35 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
     var route by remember { mutableStateOf<Route>(Route.Home) }
     var healthNote by remember { mutableStateOf<String?>(null) }
     var healthExportEnabled by remember { mutableStateOf(HealthExport.isEnabled(context)) }
+    var pendingHealthAction by remember { mutableStateOf<String?>(null) }
+
+    val healthPermissionLauncher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted ->
+        val action = pendingHealthAction
+        pendingHealthAction = null
+        val writePerms = HealthExport.permissions.filter { it.contains("WRITE") }
+        when (action) {
+            "enable" -> {
+                if (granted.containsAll(writePerms)) {
+                    healthExportEnabled = true
+                    HealthExport.setEnabled(context, true)
+                    healthNote = "Health Connect permissions granted — ring data will sync after each load."
+                    vm.summary?.let { HealthExport.push(context, it) }
+                } else {
+                    healthExportEnabled = false
+                    HealthExport.setEnabled(context, false)
+                    healthNote = "Health Connect write permissions were not granted."
+                }
+            }
+            "import" -> {
+                HealthExport.importProfile(context) { imported, note ->
+                    healthNote = note
+                    imported?.let { ProfileStore.save(context, it); vm.reload() }
+                }
+            }
+        }
+    }
 
     BackHandler(enabled = route != Route.Home) { route = Route.Home }
 
@@ -140,17 +171,27 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
                 vm.reload()
             },
             onImportHealth = {
-                HealthExport.importProfile(context) { imported, note ->
-                    healthNote = note
-                    imported?.let { ProfileStore.save(context, it); vm.reload() }
+                if (!HealthExport.isAvailable(context)) {
+                    healthNote = "Health Connect is not available on this device."
+                } else {
+                    pendingHealthAction = "import"
+                    healthPermissionLauncher.launch(HealthExport.permissions)
                 }
             },
             healthExportEnabled = healthExportEnabled,
-            onHealthExportChange = {
-                healthExportEnabled = it
-                HealthExport.setEnabled(context, it)
-                healthNote = if (it) "Ring data will be written to Health Connect after each load."
-                else "Health Connect export is off."
+            onHealthExportChange = { enabled ->
+                if (!enabled) {
+                    healthExportEnabled = false
+                    HealthExport.setEnabled(context, false)
+                    healthNote = "Health Connect export is off."
+                } else if (!HealthExport.isAvailable(context)) {
+                    healthExportEnabled = false
+                    HealthExport.setEnabled(context, false)
+                    healthNote = "Health Connect is not available on this device."
+                } else {
+                    pendingHealthAction = "enable"
+                    healthPermissionLauncher.launch(HealthExport.permissions)
+                }
             },
             onRemoveHealthSamples = {
                 HealthExport.removeAll(context) { note -> healthNote = note }
