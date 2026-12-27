@@ -195,7 +195,7 @@ class BleTransport(
      * Scan → connect → discover. Resolves once the write characteristic is ready and
      * every notification subscription has been confirmed.
      */
-    suspend fun connect(timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
+    suspend fun connect(timeoutMs: Long = DEFAULT_TIMEOUT_MS, skipBonded: Boolean = false) {
         if (BlePermissions.missing(context).isNotEmpty()) throw BleError.MissingPermission
         val ad = adapter ?: throw BleError.PoweredOff
         if (!ad.isEnabled) throw BleError.PoweredOff
@@ -269,7 +269,7 @@ class BleTransport(
             // is hopeless in exactly the common case. Android lets us address it directly
             // instead, which is what the official app does. iOS reaches for
             // retrievePeripherals(withIdentifiers:) for the same reason.
-            val bonded = if (preferBonded) bondedRing() else null
+            val bonded = if (preferBonded && !skipBonded) bondedRing() else null
             if (bonded != null) {
                 log("ble", "bonded ring '${bonded.safeName()}' ${bonded.address} — connecting directly")
                 synchronized(lock) {

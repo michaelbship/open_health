@@ -18,6 +18,7 @@ import md.thomas.openoura.store.RingKeyStore
 import md.thomas.openoura.store.isValidRingKey
 import md.thomas.openoura.store.secretFingerprint
 import uniffi.oura_core.BleWriter
+import uniffi.oura_core.PairReport
 import uniffi.oura_core.RingSession
 import uniffi.oura_core.SyncProgressListener
 import uniffi.oura_core.SyncReport
@@ -142,6 +143,94 @@ class SyncEngine(private val context: Context) {
             backoff = FIXED_3S,
             onStatus = onStatus,
         )
+    }
+
+    /**
+     * Adopt a **factory-reset** ring from the phone alone: connect over BLE, install a
+     * freshly minted 16-byte auth key (or re-install `existingKeyHex`), and save it to
+     * [RingKeyStore]. Mirrors `RingSync.pair()` on iOS.
+     */
+    suspend fun pair(
+        existingKeyHex: String? = null,
+        onStatus: (String) -> Unit,
+    ): PairReport? {
+        if (!runLock.tryLock()) {
+            log("pair", "skipped — another BLE operation is already in progress")
+            return null
+        }
+        try {
+            return pairLocked(existingKeyHex, onStatus)
+        } finally {
+            runLock.unlock()
+        }
+    }
+
+    private suspend fun pairLocked(
+        existingKeyHex: String?,
+        onStatus: (String) -> Unit,
+    ): PairReport? = coroutineScope {
+        if (BlePermissions.missing(context).isNotEmpty()) {
+            onStatus("Bluetooth permission is required — grant it and try again")
+            return@coroutineScope null
+        }
+
+        WakeLockOwner.acquire(context, "pair-screen")
+        var pump: Job? = null
+        var session: RingSession? = null
+        val t = BleTransport(context, nameContains = "Oura")
+        transport = t
+        try {
+            log("pair", "start — scanning for a factory-reset ring")
+            onStatus("looking for a ring on its charger…")
+            try {
+                t.connect(skipBonded = true)
+            } catch (e: Throwable) {
+                log("pair", "BLE connect FAILED: $e")
+                onStatus(
+                    if (e is BleError.PoweredOff || e is BleError.MissingPermission) {
+                        "Bluetooth unavailable — check power and permission in Settings"
+                    } else {
+                        "couldn't connect (${e.message ?: e}) — put the reset ring on its charger next to this phone"
+                    }
+                )
+                return@coroutineScope null
+            }
+
+            val s = RingSession(RingWriter(t, this))
+            session = s
+            pump = launch(Dispatchers.IO) {
+                try {
+                    t.notifications().consumeEach { s.pushFrame(it) }
+                } finally {
+                    s.cancel("transport closed")
+                }
+            }
+
+            onStatus("installing a new key…")
+            val report = withContext(Dispatchers.IO) {
+                s.pair(existingKeyHex)
+            }
+            // Persist BEFORE anything else can fail: the ring now holds this key and
+            // will not hand it back.
+            RingKeyStore.save(context, report.keyHex)
+            log("pair", "paired ${report.serial} minted=${report.minted}")
+            onStatus(
+                "paired with ${report.serial} — key saved to this phone. " +
+                    "Back it up now: it can't be read back off the ring."
+            )
+            return@coroutineScope report
+        } catch (e: Throwable) {
+            val message = e.message ?: e.toString()
+            log("pair", "FAILED: $message")
+            onStatus("pairing failed: $message")
+            return@coroutineScope null
+        } finally {
+            pump?.cancelAndJoin()
+            session?.close()
+            WakeLockOwner.release("pair-screen")
+            t.shutdown()
+            transport = null
+        }
     }
 
     /**

@@ -26,6 +26,8 @@ class RingSync(app: android.app.Application) : AndroidViewModel(app) {
         private set
     var busy by mutableStateOf(false)
         private set
+    private var workerRunning = false
+    private var pairingRunning = false
     var lastSummary by mutableStateOf<SyncSummary?>(null)
         private set
     var lastSuccessfulSyncAtMs by mutableStateOf<Long?>(null)
@@ -43,7 +45,10 @@ class RingSync(app: android.app.Application) : AndroidViewModel(app) {
 
     private fun onWorkInfos(infos: List<WorkInfo>) {
         val running = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
-        busy = running != null
+        workerRunning = running != null
+        busy = workerRunning || pairingRunning
+
+        if (pairingRunning) return
 
         val succeeded = infos.filter { it.state == WorkInfo.State.SUCCEEDED }
         if (running != null) {
@@ -76,6 +81,24 @@ class RingSync(app: android.app.Application) : AndroidViewModel(app) {
 
     /** Manual "Connect & Sync". The key is read from the Keystore inside the worker. */
     fun sync() = SyncScheduler.syncNow(context, RingSyncWorker.SOURCE_MANUAL)
+
+    /** Adopt a factory-reset ring directly from the phone and mint/install its 16-byte key. */
+    fun pair(existingKeyHex: String? = null, onPaired: (String) -> Unit = {}) {
+        if (busy || SyncEngine.isRunning()) return
+        pairingRunning = true
+        busy = true
+        viewModelScope.launch {
+            try {
+                val report = SyncEngine(context).pair(existingKeyHex) { msg ->
+                    status = msg
+                }
+                if (report != null) onPaired(report.keyHex)
+            } finally {
+                pairingRunning = false
+                busy = workerRunning
+            }
+        }
+    }
 
     fun resetLocalDatabase() {
         if (SyncEngine.isRunning()) {
