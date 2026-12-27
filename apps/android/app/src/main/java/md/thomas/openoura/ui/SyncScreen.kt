@@ -69,6 +69,18 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
         }
     }
 
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/x-sqlite3")
+    ) { uri ->
+        if (uri != null) ring.exportDatabase(uri)
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) ring.importDatabase(uri, onImported = onSynced)
+    }
+
     // A completed sync should refresh what is on screen behind this sheet.
     LaunchedEffect(ring.lastSummary) {
         if (ring.lastSummary != null) onSynced()
@@ -117,7 +129,7 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
             )
 
             ActionRow(if (ring.busy) "Syncing…" else "Connect & Sync") {
-                if (ring.busy) return@ActionRow
+                if (ring.busy || ring.exporting || ring.importing) return@ActionRow
                 // Ask for any missing Bluetooth grants and — on API 33+ — notification
                 // permission so the ongoing sync notification is visible. The sync starts
                 // from the launcher callback once Bluetooth is granted.
@@ -142,6 +154,26 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
                     ObsStat("next cursor", "${report.nextCursor}")
                 }
             }
+
+            Rule("backup & import")
+            ActionRow(if (ring.exporting) "Exporting…" else "Export database") {
+                if (ring.busy || ring.exporting || ring.importing) return@ActionRow
+                if (ring.canExportDatabase()) {
+                    exportLauncher.launch("oura-backup.db")
+                }
+            }
+            ActionRow(if (ring.importing) "Importing…" else "Import / merge database") {
+                if (ring.busy || ring.exporting || ring.importing) return@ActionRow
+                importLauncher.launch(arrayOf("*/*"))
+            }
+            Text(
+                "Export writes a single self-contained SQLite snapshot. Import merges events " +
+                    "and clock anchors without overwriting a paired ring's sync cursor. " +
+                    "Auth keys stay in the Keystore and are never included.",
+                fontFamily = Obs.prose,
+                fontSize = 12.sp,
+                color = colors.muted,
+            )
 
             Rule("danger zone")
             ActionRow("Reset local sync database") { ring.resetLocalDatabase() }

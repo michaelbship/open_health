@@ -71,11 +71,25 @@ class SyncEngine(private val context: Context) {
         const val SCHEDULED_MAX_ATTEMPTS = 5
 
         // Process-wide single-flight across the periodic worker, the app-start/manual
-        // one-shots, and any overlap between them. tryLock() == false is exactly the
-        // "a background sync is already running" the caller wants to skip on.
+        // one-shots, database export/import, and any overlap between them. tryLock() == false
+        // means a sync or database transfer is already in progress.
         private val runLock = Mutex()
 
         fun isRunning(): Boolean = runLock.isLocked
+
+        /**
+         * Run [block] with exclusive access to the writable database. Returns `false` without
+         * invoking [block] if a BLE sync or another database transfer is already in flight.
+         */
+        internal suspend fun runWithDbLock(block: suspend () -> Unit): Boolean {
+            if (!runLock.tryLock()) return false
+            try {
+                block()
+                return true
+            } finally {
+                runLock.unlock()
+            }
+        }
 
         internal fun isAuthenticationFailure(message: String): Boolean {
             val s = message.lowercase()
