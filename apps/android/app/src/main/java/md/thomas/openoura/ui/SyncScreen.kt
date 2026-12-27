@@ -55,15 +55,25 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
     var key by remember { mutableStateOf(RingKeyStore.load(context) ?: "") }
     var showDiagnostics by remember { mutableStateOf(false) }
     var permissionNote by remember { mutableStateOf<String?>(null) }
+    var pendingAction by remember { mutableStateOf<String?>(null) }
+    var keyCopied by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         // Only the Bluetooth grants gate the sync; a denied POST_NOTIFICATIONS just hides the
         // ongoing notification, so check the live grant state rather than the returned map.
+        val action = pendingAction
+        pendingAction = null
         if (BlePermissions.granted(context)) {
             permissionNote = null
-            if (isValidRingKey(key)) ring.sync()
+            when (action) {
+                "pair" -> ring.pair { minted ->
+                    key = minted
+                    keyCopied = false
+                }
+                else -> if (isValidRingKey(key)) ring.sync()
+            }
         } else {
             permissionNote = BlePermissions.rationale()
         }
@@ -107,13 +117,47 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
                     .background(colors.rule.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
                     .padding(horizontal = 10.dp, vertical = 10.dp),
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    if (key.isEmpty()) "32 hex characters, or pair a factory-reset ring below."
+                    else if (isValidRingKey(key)) "Looks like a valid key."
+                    else "A ring key is exactly 32 hex characters — this one is ${key.length}.",
+                    modifier = Modifier.weight(1f),
+                    fontFamily = Obs.mono,
+                    fontSize = 11.sp,
+                    color = if (key.isEmpty() || isValidRingKey(key)) colors.muted else colors.bad,
+                )
+                if (isValidRingKey(key)) {
+                    ActionRowInline(if (keyCopied) "copied" else "copy key") {
+                        copyText(context, "open oura ring key", key)
+                        keyCopied = true
+                    }
+                }
+            }
+
+            ActionRow(if (ring.busy) "Working…" else "Pair a factory-reset ring") {
+                if (ring.busy) return@ActionRow
+                val toRequest = syncPermissionsToRequest(context)
+                if (toRequest.isNotEmpty()) {
+                    pendingAction = "pair"
+                    permissionLauncher.launch(toRequest)
+                } else {
+                    ring.pair { minted ->
+                        key = minted
+                        keyCopied = false
+                    }
+                }
+            }
             Text(
-                if (key.isEmpty()) "32 hex characters, exported from the phone that onboarded this ring."
-                else if (isValidRingKey(key)) "Looks like a valid key."
-                else "A ring key is exactly 32 hex characters — this one is ${key.length}.",
-                fontFamily = Obs.mono,
-                fontSize = 11.sp,
-                color = if (key.isEmpty() || isValidRingKey(key)) colors.muted else colors.bad,
+                "Mints and installs a new 16-byte key on a factory-reset ring sitting on its " +
+                    "charger. Back up the key immediately — it cannot be read back off the ring.",
+                fontFamily = Obs.prose,
+                fontSize = 12.sp,
+                color = colors.muted,
             )
 
             ActionRow(if (ring.busy) "Syncing…" else "Connect & Sync") {
@@ -123,6 +167,7 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
                 // from the launcher callback once Bluetooth is granted.
                 val toRequest = syncPermissionsToRequest(context)
                 if (toRequest.isNotEmpty()) {
+                    pendingAction = "sync"
                     permissionLauncher.launch(toRequest)
                 } else {
                     ring.sync()
@@ -220,6 +265,11 @@ private fun syncPermissionsToRequest(context: Context): Array<String> {
     return (ble + notif).toTypedArray()
 }
 
+private fun copyText(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
 private fun copyDiagnostics(context: Context) {
     Diagnostics.flush()
     val crashes = Diagnostics.previousCrashes(context).joinToString("\n\n") {
@@ -232,6 +282,5 @@ private fun copyDiagnostics(context: Context) {
             append(crashes)
         }
     }
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("open oura diagnostics", text))
+    copyText(context, "open oura diagnostics", text)
 }
