@@ -10,4 +10,7 @@ The measure of success is this list shrinking as upstream merges PRs.
 | `ci/android-apk` | GitHub Actions `android-apk.yml` for `lite` APK builds, unit tests, and env-var release signing / GitHub Releases | waiting (ready to PR upstream) |
 | `ci/testflight-configurable` | Allow overriding `IOS_BUNDLE_ID` and `IOS_DEVELOPMENT_TEAM` in `testflight.yml` via repo variables | waiting (ready to PR upstream) |
 | `fix/uniffi-kotlin-storage-message` | Rename `SyncError::Storage.message` → `detail` so regenerated Kotlin UniFFI bindings don't clash with `Throwable.message` | waiting (ready to PR upstream) |
+| `fix/android-health-connect-permissions` | Declare Health Connect `<uses-permission>` entries in `AndroidManifest.xml`, launch `PermissionController` in `AppNav.kt`, and only cache export fingerprint after actual writes | waiting (ready to PR upstream) |
+| `fix/ble-redact-auth-key-log` | Redact `0x24` `set_auth_key` frames from Android BLE send diagnostics | waiting (ready to PR upstream) |
+| `feat/auto-enable-ring-sensors` | Enable default measurement features (`daytime_hr`, `exercise_hr`, `spo2`, `real_steps`, `cva_ppg`) when OFF during `pair()` and `sync()` | waiting (ready to PR upstream) |
 | `LOCAL-PATCHES.md` | This release-line ledger | deliberately local |
