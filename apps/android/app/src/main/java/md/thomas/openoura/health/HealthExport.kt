@@ -198,8 +198,11 @@ object HealthExport {
 
         if (records.isEmpty()) return true
         // insertRecords upserts on clientRecordId, so a re-export replaces rather than
-        // duplicates — the same contract as HealthKit's sync identifier.
-        client.insertRecords(records)
+        // duplicates — the same contract as HealthKit's sync identifier. Chunk writes so
+        // multi-year histories stay well under Health Connect's per-call record & Binder limits.
+        for (chunk in records.chunked(250)) {
+            client.insertRecords(chunk)
+        }
         return true
     }
 
