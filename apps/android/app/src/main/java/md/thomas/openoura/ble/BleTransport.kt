@@ -659,7 +659,11 @@ class BleTransport(
                 }
                 writeCont = cont
             }
-            log("send", "${data.size}B ${data.toHex()}")
+            if (data.size >= 2 && (data[0].toInt() and 0xff) == 0x24) {
+                log("send", "${data.size}B 24.. <auth key redacted>")
+            } else {
+                log("send", "${data.size}B ${data.toHex()}")
+            }
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 g.writeCharacteristic(wc, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
                     BluetoothStatusCodes.SUCCESS
