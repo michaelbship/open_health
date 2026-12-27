@@ -332,6 +332,33 @@ pub enum SyncError {
     Interrupted { reason: String },
 }
 
+/// Enable standard on-ring measurement features when currently OFF.
+/// A freshly self-paired ring starts with Daytime HR, Exercise HR, SpO2,
+/// Real Steps, and CVA PPG disabled (the official app turns them on at onboarding).
+/// Best-effort: checks status first so already-active rings incur zero flash writes,
+/// and ignores unsupported features on older firmware.
+async fn ensure_measurement_features<T: oura_link::transport::Transport>(
+    client: &OuraClient<T>,
+) {
+    use oura_protocol::protocol::feature_mode;
+    const DEFAULT_FEATURES: [u8; 5] = [
+        0x02, // daytime_hr
+        0x03, // exercise_hr
+        0x04, // spo2
+        0x0b, // real_steps
+        0x0d, // cva_ppg
+    ];
+    for feature_id in DEFAULT_FEATURES {
+        if let Ok(status) = client.feature_status(feature_id).await {
+            if status.mode == feature_mode::OFF {
+                let _ = client
+                    .set_feature_mode(feature_id, feature_mode::AUTOMATIC)
+                    .await;
+            }
+        }
+    }
+}
+
 fn storage_failure(operation: &str, error: oura_store::error::Error, checkpoint: u32) -> SyncError {
     let (code, extended_code) = match &error {
         oura_store::error::Error::Sqlite {
@@ -698,6 +725,7 @@ impl RingSession {
             .authenticate(&key)
             .await
             .map_err(|e| fail(format!("key installed on {serial} but verification failed: {e}")))?;
+        ensure_measurement_features(&client).await;
         Ok(PairReport {
             serial,
             key_hex: to_hex(&key),
@@ -746,6 +774,7 @@ impl RingSession {
         // gives the ring the whole drain to finish, so a fast postprocess lands in this
         // sync rather than the next. Fire-and-forget: a refusal is not a sync failure.
         let _ = client.check_sleep_analysis(false).await;
+        ensure_measurement_features(&client).await;
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
 
