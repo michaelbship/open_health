@@ -1995,14 +1995,14 @@ sealed class SyncException: kotlin.Exception() {
         
         val `extendedCode`: kotlin.Int, 
         
-        val `message`: kotlin.String, 
+        val `detail`: kotlin.String, 
         
         val `retryable`: kotlin.Boolean, 
         
         val `checkpoint`: kotlin.UInt
         ) : SyncException() {
         override val message
-            get() = "operation=${ `operation` }, code=${ `code` }, extendedCode=${ `extendedCode` }, message=${ `message` }, retryable=${ `retryable` }, checkpoint=${ `checkpoint` }"
+            get() = "operation=${ `operation` }, code=${ `code` }, extendedCode=${ `extendedCode` }, detail=${ `detail` }, retryable=${ `retryable` }, checkpoint=${ `checkpoint` }"
     }
     
     class Interrupted(
@@ -2060,7 +2060,7 @@ public object FfiConverterTypeSyncError : FfiConverterRustBuffer<SyncException> 
                 + FfiConverterString.allocationSize(value.`operation`)
                 + FfiConverterInt.allocationSize(value.`code`)
                 + FfiConverterInt.allocationSize(value.`extendedCode`)
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
                 + FfiConverterBoolean.allocationSize(value.`retryable`)
                 + FfiConverterUInt.allocationSize(value.`checkpoint`)
             )
@@ -2084,7 +2084,7 @@ public object FfiConverterTypeSyncError : FfiConverterRustBuffer<SyncException> 
                 FfiConverterString.write(value.`operation`, buf)
                 FfiConverterInt.write(value.`code`, buf)
                 FfiConverterInt.write(value.`extendedCode`, buf)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 FfiConverterBoolean.write(value.`retryable`, buf)
                 FfiConverterUInt.write(value.`checkpoint`, buf)
                 Unit
