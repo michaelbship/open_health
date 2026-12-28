@@ -14,4 +14,6 @@ The measure of success is this list shrinking as upstream merges PRs.
 | `fix/ble-redact-auth-key-log` | Redact `0x24` `set_auth_key` frames from Android BLE send diagnostics | waiting (ready to PR upstream) |
 | `feat/auto-enable-ring-sensors` | Enable default measurement features (`daytime_hr`, `exercise_hr`, `spo2`, `real_steps`, `cva_ppg`) when OFF during `pair()` and `sync()` | waiting (ready to PR upstream) |
 | `feat/android-db-import-export` | Atomic `merge_database` FFI in `oura-core` + Android `SyncScreen` SAF export/import-merge UI with DB lock | waiting (ready to PR upstream) |
+| `feat/force-sleep-check-sync` | Additive `RingSession::sync_with_sleep_check(force)` FFI so foreground morning syncs can finalize sleep without risking background sleep splits | waiting (ready to PR upstream) |
+| `feat/android-reliable-background-sync` | Android 3h `UPDATE` schedule, 6-min passive `autoConnect` with post-connect wake lock, `CONNECTION_PRIORITY_HIGH`, background Health Connect export, 36h stale-sync alert, bond/key-missing monitor, and sync scorecard telemetry | waiting (ready to PR upstream) |
 | `LOCAL-PATCHES.md` | This release-line ledger | deliberately local |
