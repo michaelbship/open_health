@@ -7,23 +7,34 @@ import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import md.thomas.openoura.core.Core
 import md.thomas.openoura.diag.Diagnostics.log
+import md.thomas.openoura.health.HealthExport
+import md.thomas.openoura.store.SummaryCache
 import uniffi.oura_core.SyncReport
 
 /**
- * The one place a BLE sync actually runs: every path — the 6-hour schedule, the app-start
+ * The one place a BLE sync actually runs: every path — the 3-hour schedule, the app-start
  * refresh, and the manual "Connect & Sync" button — enqueues this worker (see
  * [SyncScheduler]). It runs the headless [SyncEngine] on a foreground service so a
  * multi-minute history drain survives the app being backgrounded, and forwards live status
  * to both WorkManager progress (for the UI) and the ongoing notification.
  *
- * The `source` input selects the retry policy:
- *  - `scheduled` → 5 attempts, exponential backoff capped at 1 min (patient background run)
+ * The `source` input selects the connect / retry policy:
+ *  - `scheduled` → 1 patient 6-min passive `autoConnect = true` wait when bonded (or 5-attempt
+ *                  exponential backoff fallback if not yet bonded)
  *  - `automatic` → the cooldown/resume decision in [SyncEngine.syncAutomaticallyIfNeeded]
  *  - `manual`    → 6 attempts, fixed 3 s (unchanged from the old foreground behaviour)
+ *
+ * After a successful sync, refreshes [SummaryCache] and performs a suspending background
+ * [HealthExport.pushNow] when enabled, then checks [StaleSyncAlert] on every completion
+ * (whether the sync succeeded or failed).
  *
  * The ring key is never passed through Data — the engine reads it from the Keystore — so no
  * key material is persisted in WorkManager's job database.
@@ -60,28 +71,68 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val onStatus: (String) -> Unit = { statuses.trySend(it) }
 
         val engine = SyncEngine(applicationContext)
-        val report = when (source) {
-            SOURCE_MANUAL -> engine.run(
-                maxAttempts = SyncEngine.MANUAL_MAX_ATTEMPTS,
-                source = source,
-                backoff = SyncEngine.FIXED_3S,
-                onStatus = onStatus,
-            )
-            SOURCE_AUTOMATIC -> engine.syncAutomaticallyIfNeeded(onStatus = onStatus)
-            else -> engine.run(
-                maxAttempts = SyncEngine.SCHEDULED_MAX_ATTEMPTS,
-                source = SOURCE_SCHEDULED,
-                backoff = SyncEngine.SCHEDULED_BACKOFF,
-                onStatus = onStatus,
-            )
+        val report = try {
+            when (source) {
+                SOURCE_MANUAL -> engine.run(
+                    maxAttempts = SyncEngine.MANUAL_MAX_ATTEMPTS,
+                    source = source,
+                    backoff = SyncEngine.FIXED_3S,
+                    onStatus = onStatus,
+                )
+                SOURCE_AUTOMATIC -> engine.syncAutomaticallyIfNeeded(onStatus = onStatus)
+                else -> engine.run(
+                    maxAttempts = SyncEngine.SCHEDULED_MAX_ATTEMPTS,
+                    source = SOURCE_SCHEDULED,
+                    backoff = SyncEngine.SCHEDULED_BACKOFF,
+                    onStatus = onStatus,
+                )
+            }
+        } catch (e: CancellationException) {
+            StaleSyncAlert.checkAndNotify(applicationContext)
+            throw e
+        } finally {
+            statuses.close()
+            publisher.join()
         }
-        statuses.close()
-        publisher.join()
+
+        if (report != null) {
+            StaleSyncAlert.onSyncSucceeded(applicationContext)
+            exportSummaryInBackground(engine.lastScorecardTsMs)
+        } else {
+            StaleSyncAlert.checkAndNotify(applicationContext)
+        }
 
         // Return success either way: the engine already ran its own in-run retries, and a
-        // periodic worker reschedules itself in six hours regardless. Reporting `retry`
+        // periodic worker reschedules itself in three hours regardless. Reporting `retry`
         // here would only add a second, redundant backoff on top of the engine's.
         Result.success(report?.let(::successData) ?: workDataOf(KEY_STATUS to lastStatus))
+    }
+
+    private suspend fun exportSummaryInBackground(scorecardTsMs: Long?) {
+        val base = withContext(Dispatchers.IO) { Core.base(applicationContext) }
+        var healthExported = SyncScorecard.HEALTH_SKIPPED
+        if (base.error != null) {
+            log("core", "background summary error: ${base.error}")
+        } else {
+            withContext(Dispatchers.IO) { SummaryCache.save(applicationContext, base) }
+            if (HealthExport.isEnabled(applicationContext) && HealthExport.isAvailable(applicationContext)) {
+                healthExported = try {
+                    if (HealthExport.pushNow(applicationContext, base)) {
+                        SyncScorecard.HEALTH_TRUE
+                    } else {
+                        SyncScorecard.HEALTH_SKIPPED
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Already logged with exception type & message inside HealthExport.pushNow.
+                    SyncScorecard.HEALTH_FALSE
+                }
+            }
+        }
+        scorecardTsMs?.let { ts ->
+            SyncScorecard.updateHealthExported(applicationContext, ts, healthExported)
+        }
     }
 
     private fun successData(report: SyncReport): Data = workDataOf(

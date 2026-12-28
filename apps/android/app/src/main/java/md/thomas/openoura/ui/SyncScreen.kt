@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import md.thomas.openoura.ble.BlePermissions
 import md.thomas.openoura.ble.RingSync
+import md.thomas.openoura.ble.SyncScorecard
 import md.thomas.openoura.diag.Diagnostics
 import md.thomas.openoura.store.RingKeyStore
 import md.thomas.openoura.store.isValidRingKey
@@ -222,10 +223,14 @@ private fun syncPermissionsToRequest(context: Context): Array<String> {
 
 private fun copyDiagnostics(context: Context) {
     Diagnostics.flush()
+    val scorecard = SyncScorecard.formatRecent(context, limit = 30)
     val crashes = Diagnostics.previousCrashes(context).joinToString("\n\n") {
         "── ${it.name} ──\n${it.readText()}"
     }
     val text = buildString {
+        append("══ sync scorecard ══\n")
+        append(scorecard)
+        append("\n\n══ session log ══\n")
         append(Diagnostics.transcript())
         if (crashes.isNotEmpty()) {
             append("\n\n══ previous crashes ══\n")

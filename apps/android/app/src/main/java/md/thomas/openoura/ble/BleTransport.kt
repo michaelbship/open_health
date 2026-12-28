@@ -144,6 +144,11 @@ class BleTransport(
     private var triedBonded = false
     private var scanFallbackUsed = false
     private var subscribeRetries = 0
+    private var autoConnectMode = false
+    private var gattConnected = false
+    private var autoConnectRearms = 0
+    private var rearmRunnable: Runnable? = null
+    private var onConnectedCallback: (() -> Unit)? = null
 
     companion object {
         private const val HISTORY_FLUSH_BYTES = 32 * 1024
@@ -152,6 +157,8 @@ class BleTransport(
         private const val STATUS_LEGACY_FALSE = -1
         private const val MAX_SUBSCRIBE_RETRIES = 5
         private const val SUBSCRIBE_RETRY_MS = 250L
+        private const val MAX_AUTOCONNECT_REARMS = 5
+        private const val AUTOCONNECT_REARM_MS = 2_000L
 
         /**
          * The desktop client allows 25 s of scanning plus 30 s for connect + discovery: a
@@ -159,6 +166,35 @@ class BleTransport(
          * alone was routinely not enough. Same budget as iOS.
          */
         const val DEFAULT_TIMEOUT_MS = 50_000L
+
+        /**
+         * True when a bonded Oura ring (excluding the charging case) is paired on this phone.
+         * Checked without instantiating a [BleTransport] (and its HandlerThread) so callers
+         * can choose a passive `autoConnect = true` strategy up front.
+         */
+        @SuppressLint("MissingPermission")
+        fun hasBondedRing(context: Context, nameContains: String = "Oura"): Boolean {
+            if (BlePermissions.missing(context).isNotEmpty()) return false
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?
+            return findBondedRing(manager?.adapter, nameContains) != null
+        }
+
+        @SuppressLint("MissingPermission")
+        internal fun findBondedRing(
+            adapter: BluetoothAdapter?,
+            nameContains: String = "Oura",
+        ): BluetoothDevice? {
+            val bonded = try {
+                adapter?.bondedDevices
+            } catch (_: SecurityException) {
+                null
+            } ?: return null
+            return bonded.firstOrNull { device ->
+                val rawName = try { device.name ?: "" } catch (_: SecurityException) { "" }
+                val name = rawName.lowercase()
+                name.contains(nameContains.lowercase()) && !name.contains("charging case")
+            }
+        }
 
         /**
          * Extended history data is `0x2f … 0x43`; legacy history packets use event tags
@@ -188,8 +224,18 @@ class BleTransport(
     /**
      * Scan → connect → discover. Resolves once the write characteristic is ready and
      * every notification subscription has been confirmed.
+     *
+     * When [autoConnect] is true and a bonded ring exists, connects via Android's passive
+     * controller-level `connectGatt(..., autoConnect = true)` wait without falling back to
+     * an unfiltered scan (which AOSP suspends while screen-off). [onConnected] fires as soon
+     * as GATT transitions to `STATE_CONNECTED` so callers can acquire a wake lock only for
+     * the active drain rather than during a multi-minute passive wait.
      */
-    suspend fun connect(timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
+    suspend fun connect(
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        autoConnect: Boolean = false,
+        onConnected: (() -> Unit)? = null,
+    ) {
         if (BlePermissions.missing(context).isNotEmpty()) throw BleError.MissingPermission
         val ad = adapter ?: throw BleError.PoweredOff
         if (!ad.isEnabled) throw BleError.PoweredOff
@@ -216,6 +262,12 @@ class BleTransport(
                 triedBonded = false
                 scanFallbackUsed = false
                 subscribeRetries = 0
+                autoConnectMode = false
+                gattConnected = false
+                autoConnectRearms = 0
+                rearmRunnable?.let { handler.removeCallbacks(it) }
+                rearmRunnable = null
+                onConnectedCallback = onConnected
 
                 // Fail rather than hang forever if the ring never advertises (off the
                 // charger / not worn). Stored so finishConnect() can cancel it: a stale
@@ -234,6 +286,10 @@ class BleTransport(
                         at = "subscribing to the ring's notifications — it answered but " +
                             "would not accept the subscription. The ring serves ONE client " +
                             "at a time: close the official Oura app (force-stop it) and retry"
+                    } else if (at.startsWith("waiting passively for the bonded ring")) {
+                        at = "waiting passively for the bonded ring (${timeoutMs / 1000}s autoConnect) " +
+                            "— it never advertised in reach during the window: it may be off your " +
+                            "finger, out of battery, or held by another device"
                     } else if (at.startsWith("GATT-connecting to the bonded ring")) {
                         at = "connecting to the bonded ring: it is paired with this phone " +
                             "but never answered — put it on its charger, and close the " +
@@ -256,7 +312,7 @@ class BleTransport(
             }
 
             cont.invokeOnCancellation { disconnect() }
-            log("ble", "connect(timeout: ${timeoutMs / 1000}s) — adapter enabled")
+            log("ble", "connect(timeout: ${timeoutMs / 1000}s, autoConnect: $autoConnect) — adapter enabled")
 
             // A ring that has been onboarded is BONDED to this phone, and a bonded ring
             // that something already holds does not advertise at all — so scanning for it
@@ -265,12 +321,21 @@ class BleTransport(
             // retrievePeripherals(withIdentifiers:) for the same reason.
             val bonded = bondedRing()
             if (bonded != null) {
-                log("ble", "bonded ring '${bonded.safeName()}' ${bonded.address} — connecting directly")
+                log(
+                    "ble",
+                    "bonded ring '${bonded.safeName()}' ${bonded.address} — " +
+                        if (autoConnect) "waiting passively (autoConnect=true)" else "connecting directly"
+                )
                 synchronized(lock) {
                     triedBonded = true
-                    stage = "GATT-connecting to the bonded ring"
+                    autoConnectMode = autoConnect
+                    stage = if (autoConnect) {
+                        "waiting passively for the bonded ring (autoConnect)"
+                    } else {
+                        "GATT-connecting to the bonded ring"
+                    }
                 }
-                connectGatt(bonded)
+                connectGatt(bonded, autoConnect = autoConnect)
             } else {
                 startScan()
             }
@@ -282,11 +347,7 @@ class BleTransport(
      * charging case is excluded for the same reason it is during a scan: it advertises an
      * Oura-looking name and would win.
      */
-    private fun bondedRing(): BluetoothDevice? =
-        adapter?.bondedDevices?.firstOrNull { device ->
-            val name = device.safeName().lowercase()
-            name.contains(nameContains.lowercase()) && !name.contains("charging case")
-        }
+    private fun bondedRing(): BluetoothDevice? = findBondedRing(adapter, nameContains)
 
     private fun BluetoothDevice.safeName(): String =
         try { name ?: "" } catch (_: SecurityException) { "" }
@@ -425,31 +486,102 @@ class BleTransport(
         }
     }
 
-    private fun connectGatt(device: BluetoothDevice) {
-        // autoConnect=false: we want the fast direct connect, having just seen the
-        // advertisement. TRANSPORT_LE avoids a BR/EDR attempt on dual-mode stacks.
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    private fun connectGatt(device: BluetoothDevice, autoConnect: Boolean = false) {
+        // autoConnect=false gives a fast direct connect for foreground/manual runs;
+        // autoConnect=true asks the BLE controller to wait passively (CPU asleep) for the
+        // bonded ring's next advertisement during scheduled background runs.
+        // TRANSPORT_LE avoids a BR/EDR attempt on dual-mode stacks.
+        val created = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        if (created == null) {
+            finishConnect(Result.failure(BleError.PoweredOff))
+            return
+        }
+        synchronized(lock) { gatt = created }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            val isCurrent = synchronized(lock) {
+                if (gatt != null) {
+                    g === gatt
+                } else if (connectCont != null) {
+                    gatt = g
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!isCurrent) {
+                log("ble", "ignoring stale onConnectionStateChange(state=$newState, status=$status)")
+                return
+            }
+
             if (newState == BluetoothGatt.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                val callback = synchronized(lock) {
+                    rearmRunnable?.let { handler.removeCallbacks(it) }
+                    rearmRunnable = null
+                    gattConnected = true
+                    stage = "negotiating MTU"
+                    val cb = onConnectedCallback
+                    onConnectedCallback = null
+                    cb
+                }
+                callback?.invoke()
                 log("ble", "GATT connected — requesting a large MTU")
-                synchronized(lock) { stage = "negotiating MTU" }
                 // CoreBluetooth negotiates the MTU itself; on Android we must ask, and a
                 // 23-byte default would multiply the notification count on Ring 5 history.
                 if (!g.requestMtu(517)) {
-                    // request refused outright — carry on at the default MTU
+                    // request refused outright — still ask for high priority and carry on
+                    val prioOk = g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                    log("ble", "requestMtu(517) refused; connectionPriority(HIGH)=$prioOk — discovering services")
                     startDiscovery(g)
                 }
                 return
             }
             if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                val rearmAttempt = synchronized(lock) {
+                    if (autoConnectMode && !gattConnected && connectCont != null &&
+                        autoConnectRearms < MAX_AUTOCONNECT_REARMS
+                    ) {
+                        ++autoConnectRearms
+                    } else {
+                        0
+                    }
+                }
+                if (rearmAttempt > 0) {
+                    log(
+                        "ble",
+                        "autoConnect transient disconnect before GATT connected (status $status) — " +
+                            "re-arming passive wait ($rearmAttempt/$MAX_AUTOCONNECT_REARMS) in ${AUTOCONNECT_REARM_MS}ms"
+                    )
+                    val work = Runnable {
+                        val active = synchronized(lock) {
+                            rearmRunnable = null
+                            g === gatt && connectCont != null && !gattConnected
+                        }
+                        if (active) {
+                            val ok = try { g.connect() } catch (_: Exception) { false }
+                            if (!ok) {
+                                log("ble", "autoConnect re-arm g.connect() returned false")
+                                finishConnect(Result.failure(BleError.Gatt("autoConnect", status)))
+                            }
+                        }
+                    }
+                    synchronized(lock) {
+                        rearmRunnable?.let { handler.removeCallbacks(it) }
+                        rearmRunnable = work
+                    }
+                    handler.postDelayed(work, AUTOCONNECT_REARM_MS)
+                    return
+                }
+
                 log("ble", "peripheral disconnected (status $status)")
                 // A direct connect to a bonded ring that is out of range fails here, before
-                // any frame has flowed. That is recoverable: scan for the rest of the budget.
-                if (scanAfterBondedFailure()) return
+                // any frame has flowed. That is recoverable via scan when autoConnect=false;
+                // never fall back to an unfiltered scan during passive autoConnect because
+                // AOSP suspends unfiltered scans while the screen is off.
+                if (!autoConnectMode && scanAfterBondedFailure()) return
                 frames.close()
                 // don't strand a caller awaiting a connect or write when the link drops
                 finishWrite(Result.failure(BleError.Disconnected))
@@ -458,7 +590,13 @@ class BleTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            log("ble", "MTU = $mtu (status $status) — discovering the Oura service")
+            val active = synchronized(lock) { (gatt == null || g === gatt) && connectCont != null }
+            if (!active) return
+            val prioOk = g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+            log(
+                "ble",
+                "MTU = $mtu (status $status), connectionPriority(HIGH)=$prioOk — discovering the Oura service"
+            )
             startDiscovery(g)
         }
 
@@ -692,6 +830,13 @@ class BleTransport(
     fun disconnect() {
         frames.close()
         val g = synchronized(lock) {
+            timeoutRunnable?.let { handler.removeCallbacks(it) }
+            timeoutRunnable = null
+            rearmRunnable?.let { handler.removeCallbacks(it) }
+            rearmRunnable = null
+            onConnectedCallback = null
+            autoConnectMode = false
+            gattConnected = false
             val existing = gatt
             gatt = null
             writeChar = null
@@ -722,10 +867,15 @@ class BleTransport(
             connectCont = null
             timeoutRunnable?.let { handler.removeCallbacks(it) }
             timeoutRunnable = null
+            rearmRunnable?.let { handler.removeCallbacks(it) }
+            rearmRunnable = null
+            onConnectedCallback = null
             if (result.isFailure) {
                 // Tear down an abandoned/failed attempt so the stack stops delivering its
                 // callbacks, and reset the per-attempt state so a stray late descriptor
                 // write can't bleed into a later connect.
+                autoConnectMode = false
+                gattConnected = false
                 pendingNotifyQueue.clear()
                 writeChar = null
             }

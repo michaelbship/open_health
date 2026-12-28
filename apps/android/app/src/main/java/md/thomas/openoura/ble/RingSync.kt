@@ -89,7 +89,9 @@ class RingSync(app: android.app.Application) : AndroidViewModel(app) {
             .remove(Prefs.LAST_SUCCESSFUL_SYNC_AT)
             .remove(Prefs.SYNC_INCOMPLETE)
             .remove(Prefs.LAST_AUTOMATIC_ATTEMPT_AT)
+            .remove(Prefs.LAST_STALE_ALERT_AT)
             .apply()
+        SyncNotifications.cancelStaleAlert(context)
         status = "local sync database reset — run Connect & Sync again"
         log("db", "writable sync database reset")
     }

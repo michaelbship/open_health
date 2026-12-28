@@ -269,6 +269,44 @@ object HealthExport {
         append(s.workouts.size).append('|')
         append(s.activityDaily.keys.maxOrNull() ?: "")
     }
+
+    /**
+     * Suspending variant of [push] for background workers that need to await Health Connect
+     * export before finishing and report its outcome to [md.thomas.openoura.ble.SyncScorecard].
+     *
+     * Returns `true` when records were written, `false` when skipped (disabled, unavailable,
+     * unchanged fingerprint, or missing write permissions). Logs and rethrows exceptions
+     * (such as background `SecurityException` restrictions on newer Android versions) so
+     * callers can distinguish a failure from a clean skip.
+     */
+    suspend fun pushNow(context: Context, summary: Summary): Boolean {
+        if (!isEnabled(context) || !isAvailable(context)) {
+            log("health", "background export skipped (enabled=${isEnabled(context)}, available=${isAvailable(context)})")
+            return false
+        }
+        val fp = fingerprint(summary)
+        if (Prefs.of(context).getString(Prefs.HEALTH_EXPORT_FP, null) == fp) {
+            log("health", "background export skipped (unchanged fp=$fp)")
+            return false
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                val client = HealthConnectClient.getOrCreate(context)
+                val granted = client.permissionController.getGrantedPermissions()
+                if (!granted.containsAll(permissions.filter { it.contains("WRITE") })) {
+                    log("health", "background export skipped — write permissions not granted")
+                    return@withContext false
+                }
+                write(context, summary)
+                Prefs.of(context).edit().putString(Prefs.HEALTH_EXPORT_FP, fp).apply()
+                log("health", "background export succeeded fp=$fp")
+                true
+            } catch (e: Throwable) {
+                log("health", "background export failed (${e.javaClass.simpleName}): ${e.message}")
+                throw e
+            }
+        }
+    }
 }
 
 /**

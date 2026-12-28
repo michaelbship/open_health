@@ -26,17 +26,20 @@ object SyncScheduler {
     private const val ONESHOT_NAME = "ring-sync-now"
     private const val TAG = "ring-sync"
 
-    private const val PERIOD_HOURS = 6L
+    const val PERIOD_HOURS = 3L
 
-    /** Register the recurring 6-hour background sync. Idempotent — safe to call every launch. */
+    /**
+     * Register the recurring 3-hour background sync. Uses [ExistingPeriodicWorkPolicy.UPDATE]
+     * so existing installs automatically migrate from older schedules (e.g. 6 h) without
+     * cancelling an in-flight run.
+     */
     fun schedulePeriodic(context: Context) {
         val request = PeriodicWorkRequestBuilder<RingSyncWorker>(PERIOD_HOURS, TimeUnit.HOURS)
             .setInputData(workDataOf(RingSyncWorker.KEY_SOURCE to RingSyncWorker.SOURCE_SCHEDULED))
             .addTag(TAG)
             .build()
-        // KEEP: don't reset the 6-hour clock (or the current run) on every app launch.
         WorkManager.getInstance(context)
-            .enqueueUniquePeriodicWork(PERIODIC_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+            .enqueueUniquePeriodicWork(PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 
     /**
