@@ -446,6 +446,19 @@ final class RingSync: ObservableObject {
         RingPreferences.hasIncompleteSync = false
     }
 
+    /// Only request `check_sleep_analysis(force = true)` on foreground interactive syncs
+    /// from 05:00 local onward when today's wake night is not yet present in `SummaryCache`.
+    private func shouldForceSleepCheck(isBackground: Bool, now: Date = Date()) -> Bool {
+        if isBackground { return false }
+        let cal = Calendar.current
+        if cal.component(.hour, from: now) < 5 { return false }
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return false }
+        let today = String(format: "%04d-%02d-%02d", y, m, d)
+        guard let nights = SummaryCache.load()?.nights else { return true }
+        return !nights.contains { ($0.wake_ymd ?? $0.ymd) == today }
+    }
+
     private func beginSyncBackgroundTask(source: String) {
         guard syncBackgroundTask == .invalid else { return }
         syncBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "openoura.sync") { [weak self] in
@@ -1064,8 +1077,9 @@ final class RingSync: ObservableObject {
                 s.cancel(reason: "transport closed")
             }
 
+            let forceSleepCheck = shouldForceSleepCheck(isBackground: isBackgroundSession)
             status = "Syncing…"
-            dlog("sync", "starting FFI sync(); authenticate, app stream, then event drain")
+            dlog("sync", "starting FFI syncWithSleepCheck(force=\(forceSleepCheck)); authenticate, app stream, then event drain")
             let drainStart = ProcessInfo.processInfo.systemUptime
             do {
                 let expectedAttempt = attemptID
@@ -1079,7 +1093,12 @@ final class RingSync: ObservableObject {
                     }
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
-                let report = try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
+                let report = try await s.syncWithSleepCheck(
+                    dbPath: DB.url.path,
+                    keyHex: key,
+                    forceSleepCheck: forceSleepCheck,
+                    progress: progress
+                )
                 totalDrainMs += Int(((ProcessInfo.processInfo.systemUptime - drainStart) * 1000).rounded())
 
                 // Free the ring's single BLE slot immediately before running summary/HealthKit work.
