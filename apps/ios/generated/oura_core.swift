@@ -635,6 +635,14 @@ public protocol RingSessionProtocol : AnyObject {
      */
     func sync(dbPath: String, keyHex: String, progress: SyncProgressListener) async throws  -> SyncReport
     
+    /**
+     * Like [`Self::sync`], with explicit control over `check_sleep_analysis(force)`.
+     * Pass `force_sleep_check = true` only on foreground interactive syncs when today's
+     * sleep hasn't finalized yet; background syncs must keep `false` so they never
+     * prematurely close an in-progress night while the wearer is still asleep.
+     */
+    func syncWithSleepCheck(dbPath: String, keyHex: String, forceSleepCheck: Bool, progress: SyncProgressListener) async throws  -> SyncReport
+    
 }
 
 /**
@@ -795,6 +803,29 @@ open func sync(dbPath: String, keyHex: String, progress: SyncProgressListener)as
                 uniffi_oura_core_fn_method_ringsession_sync(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(dbPath),FfiConverterString.lower(keyHex),FfiConverterCallbackInterfaceSyncProgressListener.lower(progress)
+                )
+            },
+            pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_oura_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_oura_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeSyncReport.lift,
+            errorHandler: FfiConverterTypeSyncError.lift
+        )
+}
+    
+    /**
+     * Like [`Self::sync`], with explicit control over `check_sleep_analysis(force)`.
+     * Pass `force_sleep_check = true` only on foreground interactive syncs when today's
+     * sleep hasn't finalized yet; background syncs must keep `false` so they never
+     * prematurely close an in-progress night while the wearer is still asleep.
+     */
+open func syncWithSleepCheck(dbPath: String, keyHex: String, forceSleepCheck: Bool, progress: SyncProgressListener)async throws  -> SyncReport {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_oura_core_fn_method_ringsession_sync_with_sleep_check(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(dbPath),FfiConverterString.lower(keyHex),FfiConverterBool.lower(forceSleepCheck),FfiConverterCallbackInterfaceSyncProgressListener.lower(progress)
                 )
             },
             pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
@@ -1776,6 +1807,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_sync() != 10321) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_sync_with_sleep_check() != 35450) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_constructor_ringsession_new() != 7650) {

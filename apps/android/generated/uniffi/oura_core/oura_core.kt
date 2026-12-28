@@ -801,6 +801,8 @@ internal open class UniffiVTableCallbackInterfaceSyncProgressListener(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -837,6 +839,8 @@ internal interface UniffiLib : Library {
     fun uniffi_oura_core_fn_method_ringsession_push_frame(`ptr`: Pointer,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_oura_core_fn_method_ringsession_sync(`ptr`: Pointer,`dbPath`: RustBuffer.ByValue,`keyHex`: RustBuffer.ByValue,`progress`: Long,
+    ): Long
+    fun uniffi_oura_core_fn_method_ringsession_sync_with_sleep_check(`ptr`: Pointer,`dbPath`: RustBuffer.ByValue,`keyHex`: RustBuffer.ByValue,`forceSleepCheck`: Byte,`progress`: Long,
     ): Long
     fun uniffi_oura_core_fn_init_callback_vtable_blewriter(`vtable`: UniffiVTableCallbackInterfaceBleWriter,
     ): Unit
@@ -1012,6 +1016,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_oura_core_checksum_method_ringsession_sync(
     ): Short
+    fun uniffi_oura_core_checksum_method_ringsession_sync_with_sleep_check(
+    ): Short
     fun uniffi_oura_core_checksum_constructor_ringsession_new(
     ): Short
     fun uniffi_oura_core_checksum_method_blewriter_write(
@@ -1084,6 +1090,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_method_ringsession_sync() != 10321.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_oura_core_checksum_method_ringsession_sync_with_sleep_check() != 35450.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_constructor_ringsession_new() != 7650.toShort()) {
@@ -1638,6 +1647,14 @@ public interface RingSessionInterface {
      */
     suspend fun `sync`(`dbPath`: kotlin.String, `keyHex`: kotlin.String, `progress`: SyncProgressListener): SyncReport
     
+    /**
+     * Like [`Self::sync`], with explicit control over `check_sleep_analysis(force)`.
+     * Pass `force_sleep_check = true` only on foreground interactive syncs when today's
+     * sleep hasn't finalized yet; background syncs must keep `false` so they never
+     * prematurely close an in-progress night while the wearer is still asleep.
+     */
+    suspend fun `syncWithSleepCheck`(`dbPath`: kotlin.String, `keyHex`: kotlin.String, `forceSleepCheck`: kotlin.Boolean, `progress`: SyncProgressListener): SyncReport
+    
     companion object
 }
 
@@ -1847,6 +1864,33 @@ open class RingSession: Disposable, AutoCloseable, RingSessionInterface {
             UniffiLib.INSTANCE.uniffi_oura_core_fn_method_ringsession_sync(
                 thisPtr,
                 FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`keyHex`),FfiConverterTypeSyncProgressListener.lower(`progress`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_oura_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_oura_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_oura_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeSyncReport.lift(it) },
+        // Error FFI converter
+        SyncException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Like [`Self::sync`], with explicit control over `check_sleep_analysis(force)`.
+     * Pass `force_sleep_check = true` only on foreground interactive syncs when today's
+     * sleep hasn't finalized yet; background syncs must keep `false` so they never
+     * prematurely close an in-progress night while the wearer is still asleep.
+     */
+    @Throws(SyncException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `syncWithSleepCheck`(`dbPath`: kotlin.String, `keyHex`: kotlin.String, `forceSleepCheck`: kotlin.Boolean, `progress`: SyncProgressListener) : SyncReport {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_oura_core_fn_method_ringsession_sync_with_sleep_check(
+                thisPtr,
+                FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`keyHex`),FfiConverterBoolean.lower(`forceSleepCheck`),FfiConverterTypeSyncProgressListener.lower(`progress`),
             )
         },
         { future, callback, continuation -> UniffiLib.INSTANCE.ffi_oura_core_rust_future_poll_rust_buffer(future, callback, continuation) },

@@ -321,6 +321,11 @@ void uniffi_oura_core_fn_method_ringsession_push_frame(void*_Nonnull ptr, RustBu
 uint64_t uniffi_oura_core_fn_method_ringsession_sync(void*_Nonnull ptr, RustBuffer db_path, RustBuffer key_hex, uint64_t progress
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SYNC_WITH_SLEEP_CHECK
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SYNC_WITH_SLEEP_CHECK
+uint64_t uniffi_oura_core_fn_method_ringsession_sync_with_sleep_check(void*_Nonnull ptr, RustBuffer db_path, RustBuffer key_hex, int8_t force_sleep_check, uint64_t progress
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_INIT_CALLBACK_VTABLE_BLEWRITER
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_INIT_CALLBACK_VTABLE_BLEWRITER
 void uniffi_oura_core_fn_init_callback_vtable_blewriter(UniffiVTableCallbackInterfaceBleWriter* _Nonnull vtable
@@ -771,6 +776,12 @@ uint16_t uniffi_oura_core_checksum_method_ringsession_push_frame(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SYNC
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SYNC
 uint16_t uniffi_oura_core_checksum_method_ringsession_sync(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SYNC_WITH_SLEEP_CHECK
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SYNC_WITH_SLEEP_CHECK
+uint16_t uniffi_oura_core_checksum_method_ringsession_sync_with_sleep_check(void
     
 );
 #endif

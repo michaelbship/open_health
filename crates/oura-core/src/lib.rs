@@ -827,6 +827,21 @@ impl RingSession {
         key_hex: String,
         progress: Box<dyn SyncProgressListener>,
     ) -> Result<SyncReport, SyncError> {
+        self.sync_with_sleep_check(db_path, key_hex, false, progress)
+            .await
+    }
+
+    /// Like [`Self::sync`], with explicit control over `check_sleep_analysis(force)`.
+    /// Pass `force_sleep_check = true` only on foreground interactive syncs when today's
+    /// sleep hasn't finalized yet; background syncs must keep `false` so they never
+    /// prematurely close an in-progress night while the wearer is still asleep.
+    pub async fn sync_with_sleep_check(
+        &self,
+        db_path: String,
+        key_hex: String,
+        force_sleep_check: bool,
+        progress: Box<dyn SyncProgressListener>,
+    ) -> Result<SyncReport, SyncError> {
         let mut stop = self.stop.subscribe();
         if let Some(reason) = stop.borrow().clone() {
             return Err(SyncError::Interrupted { reason });
@@ -835,7 +850,7 @@ impl RingSession {
             biased;
             _ = stop.changed() => Err(SyncError::Interrupted {
                 reason: stop.borrow().clone().unwrap_or_else(|| "cancelled".into()) }),
-            result = self.sync_inner(db_path, key_hex, progress) => result,
+            result = self.sync_inner(db_path, key_hex, force_sleep_check, progress) => result,
         }
     }
 
@@ -987,6 +1002,7 @@ impl RingSession {
         &self,
         db_path: String,
         key_hex: String,
+        force_sleep_check: bool,
         progress: Box<dyn SyncProgressListener>,
     ) -> Result<SyncReport, SyncError> {
         let fail = |e: String| SyncError::Failed(e);
@@ -1023,7 +1039,7 @@ impl RingSession {
         // it postprocesses a sleep — not while it is recording one. Triggering it here
         // gives the ring the whole drain to finish, so a fast postprocess lands in this
         // sync rather than the next. Fire-and-forget: a refusal is not a sync failure.
-        let _ = client.check_sleep_analysis(false).await;
+        let _ = client.check_sleep_analysis(force_sleep_check).await;
         ensure_measurement_features(&client).await;
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
@@ -1906,6 +1922,110 @@ mod raw_event_tests {
         .expect("merge exported backup");
         assert_eq!(restored_report.events_inserted, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_with_sleep_check_sends_force_flag_only_when_requested() {
+        struct NullProgress;
+        impl SyncProgressListener for NullProgress {
+            fn on_progress(&self, _stage: String, _bytes_left: u64, _events_synced: u32) {}
+        }
+        struct RecordingWriter {
+            tx: broadcast::Sender<Vec<u8>>,
+            sent: Mutex<Vec<Vec<u8>>>,
+        }
+        impl BleWriter for RecordingWriter {
+            fn write(&self, data: Vec<u8>) {
+                self.sent.lock().unwrap().push(data.clone());
+                let tx = self.tx.clone();
+                match data.as_slice() {
+                    // Auth nonce request -> return 16 zero-bytes nonce
+                    [0x2f, 0x01, 0x2b] => {
+                        let mut frame = vec![0x2f, 0x10, 0x2c];
+                        frame.extend_from_slice(&[0u8; 15]);
+                        let _ = tx.send(frame);
+                    }
+                    // Authenticate -> success (state 0x00)
+                    [0x2f, _, 0x2d, ..] => {
+                        let _ = tx.send(vec![0x2f, 0x02, 0x2e, 0x00]);
+                    }
+                    // Feature status read (ensure_measurement_features) -> already AUTOMATIC (0x01)
+                    [0x2f, 0x02, 0x20, feat] => {
+                        let _ = tx.send(vec![0x2f, 0x06, 0x21, *feat, 0x01, 0x00, 0x00, 0x00]);
+                    }
+                    // Hardware / serial info
+                    [0x18, 0x03, 0x18, 0x00, 0x10] => {
+                        let mut f = vec![0x19, 0x07, 0x00];
+                        f.extend_from_slice(b"COR_08");
+                        let _ = tx.send(f);
+                    }
+                    [0x18, 0x03, 0x08, 0x00, 0x10] => {
+                        let mut f = vec![0x19, 0x05, 0x00];
+                        f.extend_from_slice(b"TEST");
+                        let _ = tx.send(f);
+                    }
+                    // Stream subscribe 16 01 02
+                    [0x16, 0x01, 0x02] => {
+                        let _ = tx.send(vec![0x17, 0x01, 0x02]);
+                    }
+                    // SyncTime
+                    [0x12, ..] => {
+                        let _ = tx.send(vec![0x13, 0x01, 0x00]);
+                    }
+                    // Sleep check / DataFlush (0x28 0x01 <force>)
+                    [0x28, 0x01, _] => {
+                        let _ = tx.send(vec![0x29, 0x01, 0x00]);
+                    }
+                    // Firmware
+                    [0x08, ..] => {
+                        let _ = tx.send(vec![0x09, 0x01, 0x00]);
+                    }
+                    // ExtGetEvent -> unsupported so falls back to legacy empty GetEvent
+                    [0x2f, _, 0x41, ..] => {
+                        let _ = tx.send(vec![0x2f, 0x02, 0x00, 0x41]);
+                    }
+                    // Legacy GetEvent -> 0 events, 0 bytes left
+                    [0x10, ..] => {
+                        let _ = tx.send(vec![0x11, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("oura-core-force-sleep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sleep.db");
+
+        for force in [false, true] {
+            let _ = std::fs::remove_file(&db_path);
+            let (tx, _) = broadcast::channel(64);
+            let writer = Arc::new(RecordingWriter {
+                tx: tx.clone(),
+                sent: Mutex::new(Vec::new()),
+            });
+            let session = RingSession {
+                tx,
+                writer: writer.clone(),
+                stop: watch::channel(None).0,
+            };
+            let _ = session
+                .sync_with_sleep_check(
+                    db_path.to_string_lossy().into_owned(),
+                    "00112233445566778899aabbccddeeff".into(),
+                    force,
+                    Box::new(NullProgress),
+                )
+                .await
+                .expect("mock sync should succeed");
+            let sent = writer.sent.lock().unwrap();
+            let first_28 = sent
+                .iter()
+                .find(|p| p.first() == Some(&0x28))
+                .expect("expected 0x28 sleep check packet");
+            assert_eq!(first_28.as_slice(), &[0x28, 0x01, u8::from(force)]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
