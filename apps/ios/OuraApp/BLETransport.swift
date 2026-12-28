@@ -16,6 +16,8 @@ enum RingUUID {
     static let service = CBUUID(string: "98ED0001-A541-11E4-B6A0-0002A5D5C51B")
     static let chargingCaseService = CBUUID(string: "8BC5888F-C577-4F5D-857F-377354093F13")
     static let write = CBUUID(string: "98ED0002-A541-11E4-B6A0-0002A5D5C51B")
+    /// Bluetooth SIG company identifier assigned to Oura Health Oy.
+    static let companyIdentifier: UInt16 = 0x02B2
     // notify/indicate chars: gen-4 uses …0003; Ring 5 adds …0004/0005/0006.
     static let notify: Set<String> = [
         "98ED0003-A541-11E4-B6A0-0002A5D5C51B",
@@ -52,16 +54,29 @@ enum BLEError: Error, CustomStringConvertible {
     }
 }
 
-/// Scans for an Oura ring advertising the service (filtered by case-insensitive
-/// name), connects, discovers the write + notify characteristics, and bridges them
-/// to `RingTransport`. Mirrors `oura-link::ble::Connection`.
+/// Connects to an Oura ring over the app-lifetime `CentralManagerCoordinator`, discovers
+/// the write + notify characteristics, and bridges them to `RingTransport`. Mirrors
+/// `oura-link::ble::Connection`.
+///
+/// Connection strategy:
+/// 1. If handed a `preconnectedPeripheral` (from CoreBluetooth state restoration or a
+///    passive pending background connect), jump straight into GATT service discovery.
+/// 2. If `allowDirectRetrieve` is enabled and `preferredPeripheralID` is known, try
+///    `retrieveConnectedPeripherals(withServices:)` and `retrievePeripherals(withIdentifiers:)`
+///    first before scanning, with automatic fallback to scan if direct connect stalls.
+/// 3. When scanning in the background (`isBackground == true`), pass
+///    `withServices: [RingUUID.service]` and `AllowDuplicatesKey: false` (CoreBluetooth
+///    ignores unfiltered scans in the background). Keep unfiltered scanning only for
+///    foreground interactive discovery and pairing.
 // @unchecked Sendable: continuations are taken/resumed under `lock`, and the rest of
-// the mutable CB state is only touched on the central manager's callback queue.
-final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
-    private let bleQueue = DispatchQueue(label: "md.thomas.openoura.ble", qos: .userInitiated)
+// the mutable CB state is only touched on the coordinator's serial `bleQueue`.
+final class BLETransport: NSObject, RingTransport, CBPeripheralDelegate, @unchecked Sendable {
+    private let coordinator: CentralManagerCoordinator
+    private var bleQueue: DispatchQueue { coordinator.bleQueue }
     private var closed = false
     private var writeTimeout: DispatchWorkItem?
-    private var central: CBCentralManager!
+    private var directConnectFallback: DispatchWorkItem?
+    private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var _connectedPeripheralID: UUID?
     var connectedPeripheralID: UUID? {
@@ -73,8 +88,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private let nameContains: String
     private let preferredPeripheralID: UUID?
     private let excludedPeripheralIDs: Set<UUID>
+    private let allowDirectRetrieve: Bool
+    private let isBackground: Bool
+    private let preconnectedPeripheral: CBPeripheral?
     private var scanStartedAt: Date?
-
+    private var connectBudget: TimeInterval = 50
+    private var attemptingDirectConnect = false
 
     private var notifyContinuation: AsyncStream<Data>.Continuation?
     // recreated per connect() so a reconnect gets a fresh, live stream — the previous
@@ -96,7 +115,6 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private var writeCont: CheckedContinuation<Void, Error>?
     private var connectTimeout: DispatchWorkItem?
     private var pendingNotify = 0 // notify subscriptions still awaiting confirmation
-    private var poweredOn = false
     // where the in-flight connect currently is, for the timeout error message.
     private var stage = "waiting for Bluetooth to power on"
     // advertisement reports already logged (id|name) — allow-duplicates re-reports the
@@ -106,31 +124,31 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     // distinct non-ring devices seen this scan: proves the radio works when the ring
     // itself never shows up (written on the CB queue, read under `lock` at timeout).
     private var otherDevices = Set<UUID>()
-    // delegate callbacks land on a concurrent queue; this serialises take-and-resume
-    // of the continuations so a success and a timeout can't both resume one (a crash).
+    // serialises take-and-resume of continuations and cross-queue property reads.
     private let lock = NSLock()
 
     init(nameContains: String = "Oura",
          preferredPeripheralID: UUID? = nil,
-         excludedPeripheralIDs: Set<UUID> = []) {
+         excludedPeripheralIDs: Set<UUID> = [],
+         allowDirectRetrieve: Bool = true,
+         isBackground: Bool = false,
+         preconnectedPeripheral: CBPeripheral? = nil,
+         coordinator: CentralManagerCoordinator = .shared) {
         self.nameContains = nameContains
-        self.preferredPeripheralID = preferredPeripheralID
+        self.preferredPeripheralID = preferredPeripheralID ?? preconnectedPeripheral?.identifier
         self.excludedPeripheralIDs = excludedPeripheralIDs
+        self.allowDirectRetrieve = allowDirectRetrieve
+        self.isBackground = isBackground
+        self.preconnectedPeripheral = preconnectedPeripheral
+        self.coordinator = coordinator
         super.init()
-        // CoreBluetooth requires a SERIAL queue for delegate callbacks; a concurrent
-        // global queue can deliver them out of order (e.g. a notify confirmation
-        // racing service discovery).
-        central = CBCentralManager(
-            delegate: self,
-            queue: bleQueue)
     }
 
-    /// Scan → connect → discover. Resolves once the write characteristic is ready
-    /// and notifications are subscribed.
+    /// Retrieve / connect / scan → discover. Resolves once the write characteristic is
+    /// ready and all notify characteristics are subscribed.
     ///
-    /// The default budget mirrors the desktop client, which allows 25 s of scanning
-    /// plus 30 s for connect + discovery: a worn ring advertises in low-power mode
-    /// only intermittently, so 20 s of scan alone was routinely not enough.
+    /// The default foreground budget mirrors the desktop client (50 s): a worn ring
+    /// advertises in low-power mode only intermittently.
     func connect(timeout: TimeInterval = 50) async throws {
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
@@ -138,13 +156,19 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                 bleQueue.async { [self] in
                     guard !closed else { c.resume(throwing: BLEError.disconnected); return }
                     guard connectCont == nil, writeChar == nil else { c.resume(throwing: BLEError.busy); return }
+                    connectBudget = timeout
                     connectCont = c
                     stage = "initializing Bluetooth"
                     notifications = AsyncStream(bufferingPolicy: .bufferingOldest(256)) { self.notifyContinuation = $0 }
+
+                    let cm = coordinator.attachOnQueue(self)
+                    central = cm
+
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.connectCont != nil else { return }
                         dlog("ble", "timeout stage=\(self.stage) budget=\(timeout)s otherDevices=\(self.otherDevices.count)")
-                        let error: BLEError = self.central.isScanning && self.peripheral == nil
+                        let isScanningNoRing = (self.central?.isScanning == true) && self.peripheral == nil
+                        let error: BLEError = isScanningNoRing
                             ? .ringNotAdvertising(otherDevices: self.otherDevices.count)
                             : .timedOut(stage: self.stage)
                         self.finishConnect(.failure(error))
@@ -152,42 +176,125 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     }
                     connectTimeout = work
                     bleQueue.asyncAfter(deadline: .now() + timeout, execute: work)
-                    if central.state == .poweredOn { startScan() }
-                    else if [.poweredOff, .unauthorized, .unsupported].contains(central.state) {
+
+                    if cm.state == .poweredOn {
+                        beginConnectionOnQueue()
+                    } else if [.poweredOff, .unauthorized, .unsupported].contains(cm.state) {
                         finishConnect(.failure(BLEError.poweredOff))
+                        closeOnQueue()
                     }
                 }
             }
         } onCancel: { self.abort() }
     }
 
-    private static func name(of state: CBManagerState) -> String {
-        switch state {
-        case .poweredOn: return "poweredOn"
-        case .poweredOff: return "poweredOff"
-        case .unauthorized: return "unauthorized (check Settings > Privacy > Bluetooth)"
-        case .unsupported: return "unsupported"
-        case .resetting: return "resetting"
-        case .unknown: return "unknown (still initializing)"
-        @unknown default: return "state \(state.rawValue)"
+    private func beginConnectionOnQueue() {
+        guard !closed, connectCont != nil, let central else { return }
+
+        // 1. Pre-connected peripheral handed off from state restoration or passive connect.
+        if let pre = preconnectedPeripheral {
+            guard pre.state == .connected else {
+                dlog("ble", "preconnected ring id=\(pre.identifier.uuidString.suffix(12)) is no longer connected (state=\(CentralManagerCoordinator.peripheralStateName(pre.state)))")
+                finishConnect(.failure(BLEError.disconnected))
+                closeOnQueue()
+                return
+            }
+            peripheral = pre
+            pre.delegate = self
+            lock.lock()
+            _connectedPeripheralID = pre.identifier
+            stage = "discovering services/characteristics"
+            lock.unlock()
+            let mtu = pre.maximumWriteValueLength(for: .withResponse)
+            dlog("ble", "adopting preconnected ring id=\(pre.identifier.uuidString.suffix(12)) (maxWrite=\(mtu)B); discovering Oura service")
+            pre.discoverServices([RingUUID.service])
+            return
         }
+
+        // 2. Direct retrieval before scanning when a preferred peripheral UUID is saved.
+        if allowDirectRetrieve,
+           let preferred = preferredPeripheralID,
+           !excludedPeripheralIDs.contains(preferred) {
+            if let connectedMatch = central.retrieveConnectedPeripherals(withServices: [RingUUID.service])
+                .first(where: { $0.identifier == preferred }) {
+                adoptForDirectConnectOnQueue(connectedMatch, central: central, source: "retrieveConnectedPeripherals")
+                return
+            }
+            if let known = central.retrievePeripherals(withIdentifiers: [preferred]).first {
+                adoptForDirectConnectOnQueue(known, central: central, source: "retrievePeripherals")
+                return
+            }
+            dlog("ble", "preferred ring id=\(preferred.uuidString.suffix(12)) not in CoreBluetooth cache; scanning")
+        }
+
+        // 3. Fallback to scanning.
+        startScanOnQueue()
     }
 
-    private func startScan() {
+    private func adoptForDirectConnectOnQueue(_ target: CBPeripheral, central: CBCentralManager, source: String) {
+        peripheral = target
+        target.delegate = self
+        attemptingDirectConnect = true
+        lock.lock()
+        _connectedPeripheralID = target.identifier
+        stage = "connecting directly to known ring"
+        lock.unlock()
+
+        if target.state == .connected {
+            attemptingDirectConnect = false
+            let mtu = target.maximumWriteValueLength(for: .withResponse)
+            dlog("ble", "\(source) hit already-connected ring id=\(target.identifier.uuidString.suffix(12)) (maxWrite=\(mtu)B); discovering Oura service")
+            lock.lock(); stage = "discovering services/characteristics"; lock.unlock()
+            target.discoverServices([RingUUID.service])
+            return
+        }
+
+        dlog("ble", "\(source) hit ring id=\(target.identifier.uuidString.suffix(12)) state=\(CentralManagerCoordinator.peripheralStateName(target.state)); connecting directly")
+        central.connect(target, options: nil)
+
+        // If direct connect does not complete within the fallback window (e.g., stale UUID
+        // after factory reset or ring rotating identity), cancel direct connect and fall
+        // back to scanning for the rest of the connect timeout.
+        let fallbackDelay = min(isBackground ? 8.0 : 12.0, max(4.0, connectBudget * 0.45))
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.closed,
+                  self.connectCont != nil,
+                  self.attemptingDirectConnect,
+                  let p = self.peripheral,
+                  p.state != .connected,
+                  self.writeChar == nil else { return }
+            dlog("ble", "direct connect stalled after \(Int(fallbackDelay))s; falling back to scan")
+            self.attemptingDirectConnect = false
+            self.peripheral = nil
+            self.lock.lock(); self._connectedPeripheralID = nil; self.lock.unlock()
+            self.central?.cancelPeripheralConnection(p)
+            self.startScanOnQueue()
+        }
+        directConnectFallback?.cancel()
+        directConnectFallback = fallback
+        bleQueue.asyncAfter(deadline: .now() + fallbackDelay, execute: fallback)
+    }
+
+    private func startScanOnQueue() {
+        guard !closed, connectCont != nil, let central else { return }
         scanStartedAt = Date()
         lock.lock(); stage = "scanning; no ring advertisement seen yet"; lock.unlock()
-        dlog("ble", "scanning (unfiltered, allow duplicates); matching service \(RingUUID.service)")
-        // UNFILTERED scan, matching done in didDiscover: an OS-side service filter
-        // reports nothing when the ring isn't advertising, which is indistinguishable
-        // from broken Bluetooth. Seeing (and counting) other devices' advertisements
-        // proves the radio works and pins the failure on the ring itself.
-        // Allow duplicate discovery reports: the ring's ADV packet is full (flags +
-        // 128-bit service UUID + manufacturer data), so its name only arrives in the
-        // scan response, which a worn ring in low-power mode answers lazily. Without
-        // duplicates iOS may coalesce the ring into a single early, name-less report.
-        central.scanForPeripherals(
-            withServices: nil,
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        if isBackground {
+            // CoreBluetooth ignores unfiltered scans (withServices: nil) and allow-duplicates
+            // when running in the background. Always filter by the Oura service UUID.
+            dlog("ble", "scanning in background (service-filtered \(RingUUID.service), allow duplicates=false)")
+            central.scanForPeripherals(
+                withServices: [RingUUID.service],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        } else {
+            dlog("ble", "scanning (unfiltered, allow duplicates); matching service \(RingUUID.service)")
+            // Foreground interactive scan: unfiltered + allow duplicates proves radio liveness
+            // via otherDevices count and captures lazy scan-response names from worn rings.
+            central.scanForPeripherals(
+                withServices: nil,
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        }
     }
 
     /// Finish the inbound frame stream so a Rust drain blocked on `recv` returns at once
@@ -195,16 +302,22 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     /// surfaces the error promptly rather than proceeding as if the frame was sent.
     func abort() { bleQueue.async { self.closeOnQueue() } }
     func disconnect() { abort() }
+
     private func closeOnQueue() {
         guard !closed else { return }
         closed = true
-        central.stopScan()
+        directConnectFallback?.cancel(); directConnectFallback = nil
+        attemptingDirectConnect = false
+        if coordinator.isActiveOnQueue(self), central?.isScanning == true {
+            central?.stopScan()
+        }
         finishWrite(.failure(BLEError.disconnected))
         finishConnect(.failure(BLEError.disconnected))
         notifyContinuation?.finish()
         historyBuffer.removeAll()
-        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        if let p = peripheral { central?.cancelPeripheralConnection(p) }
         peripheral = nil; writeChar = nil
+        coordinator.detachOnQueue(self)
     }
 
     func write(_ data: Data) async throws {
@@ -229,14 +342,21 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             }
         } onCancel: { self.abort() }
     }
-    // ── CBCentralManagerDelegate ──
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+
+    // ── Routed from CentralManagerCoordinator (all on bleQueue) ──
+
+    func ownsOnQueue(_ candidate: CBPeripheral) -> Bool {
+        guard !closed else { return false }
+        return peripheral === candidate || preconnectedPeripheral === candidate
+    }
+
+    func handleCentralStateUpdateOnQueue(_ state: CBManagerState) {
         guard !closed else { return }
-        dlog("ble", "central state → \(Self.name(of: central.state))")
-        switch central.state {
+        switch state {
         case .poweredOn:
-            poweredOn = true
-            if connectCont != nil { startScan() }
+            if connectCont != nil, peripheral == nil, central?.isScanning != true {
+                beginConnectionOnQueue()
+            }
         case .poweredOff, .unauthorized, .unsupported:
             finishConnect(.failure(BLEError.poweredOff))
             closeOnQueue()
@@ -244,12 +364,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         }
     }
 
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+    func handleDiscoverOnQueue(_ peripheral: CBPeripheral,
+                               advertisementData: [String: Any], rssi RSSI: NSNumber) {
         // ignore a discovery that arrives after the attempt already resolved (e.g. a
         // callback queued just past the timeout) — don't start a stray connection.
         lock.lock(); let active = connectCont != nil; lock.unlock()
-        guard active, !closed, self.peripheral == nil else { return }
+        guard active, !closed, self.peripheral == nil, let central else { return }
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? ""
         let advServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
@@ -326,27 +446,41 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         central.connect(peripheral, options: nil)
     }
 
-    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+    func handleConnectOnQueue(_ peripheral: CBPeripheral) {
         guard !closed, self.peripheral === peripheral else { return }
+        directConnectFallback?.cancel(); directConnectFallback = nil
+        attemptingDirectConnect = false
         let mtu = peripheral.maximumWriteValueLength(for: .withResponse)
         dlog("ble", "GATT connected (maxWrite=\(mtu)B); discovering the Oura service")
         lock.lock(); stage = "discovering services/characteristics"; lock.unlock()
         peripheral.discoverServices([RingUUID.service])
     }
 
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
-                        error: Error?) {
+    func handleFailToConnectOnQueue(_ peripheral: CBPeripheral, error: Error?) {
         guard !closed, self.peripheral === peripheral else { return }
+        directConnectFallback?.cancel(); directConnectFallback = nil
+        if attemptingDirectConnect, connectCont != nil {
+            dlog("ble", "direct GATT connect failed (\(error.map { String(describing: $0) } ?? "no error info")); falling back to scan")
+            attemptingDirectConnect = false
+            self.peripheral = nil
+            lock.lock(); _connectedPeripheralID = nil; lock.unlock()
+            startScanOnQueue()
+            return
+        }
         dlog("ble", "GATT connect FAILED: \(error.map { String(describing: $0) } ?? "no error info")")
         finishConnect(.failure(error ?? BLEError.notFound))
     }
 
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
-                        error: Error?) {
+    func handleDisconnectOnQueue(_ peripheral: CBPeripheral, error: Error?) {
         guard !closed, self.peripheral === peripheral else { return }
+        directConnectFallback?.cancel(); directConnectFallback = nil
+        attemptingDirectConnect = false
         dlog("ble", "peripheral disconnected: \(error.map { String(describing: $0) } ?? "clean")")
         notifyContinuation?.finish()
         closed = true
+        self.peripheral = nil
+        writeChar = nil
+        coordinator.detachOnQueue(self)
         // don't strand a caller awaiting a connect or write when the link drops.
         finishWrite(.failure(BLEError.disconnected))
         finishConnect(.failure(BLEError.disconnected))
@@ -507,11 +641,13 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         let timer = connectTimeout; connectTimeout = nil
         lock.unlock()
         timer?.cancel() // stop a still-pending timeout from firing on a finished attempt
+        directConnectFallback?.cancel(); directConnectFallback = nil
+        attemptingDirectConnect = false
         if case .failure = result {
             // tear down an abandoned/failed attempt: cancel the peripheral so iOS stops
             // delivering its callbacks, and reset the per-attempt state so a stray late
             // didUpdateNotificationStateFor can't bleed into a later connect's counter.
-            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            if let p = peripheral { central?.cancelPeripheralConnection(p) }
             peripheral = nil
             writeChar = nil
             lock.lock(); pendingNotify = 0; lock.unlock()

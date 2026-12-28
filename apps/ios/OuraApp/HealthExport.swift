@@ -2,15 +2,25 @@ import Foundation
 import Combine
 import HealthKit
 import Darwin
+import UIKit
+
+enum HealthExportOutcome: String, Sendable {
+    case ok
+    case skipped
+    case disabled
+    case deferred
+    case error
+}
 
 /// Writes ring-derived samples to Apple Health and removes ones we previously
 /// saved that no longer exist (a dropped false-positive hike, a restaged night).
 /// Off unless the user turns it on in Profile. All samples are tagged with a
 /// sync identifier so Health can replace them and we can find them to delete.
-final class HealthExport: ObservableObject {
+final class HealthExport: ObservableObject, @unchecked Sendable {
     static let shared = HealthExport()
     private static let enabledKey = "health.export.enabled"
     private static let fingerprintKey = "health.export.fp"
+    private static let pendingExportKey = "health.export.pending-after-unlock"
     private static let syncPrefix = "openoura."
 
     /// RMSSD and SDNN are different measurements. SDKs before iOS 27 do not
@@ -32,9 +42,22 @@ final class HealthExport: ObservableObject {
     private let store = HKHealthStore()
     private let queue = DispatchQueue(label: "md.thomas.openoura.health", qos: .utility)
     private var pushing = false
+    private var unlockObserver: NSObjectProtocol?
 
     private init() {
         enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self,
+                  self.enabled,
+                  UserDefaults.standard.bool(forKey: Self.pendingExportKey),
+                  let cached = SummaryCache.load() else { return }
+            dlog("health", "retrying deferred Apple Health export after device unlock")
+            self.push(cached, force: false)
+        }
     }
 
     static var shareTypes: Set<HKSampleType> {
@@ -99,7 +122,31 @@ final class HealthExport: ObservableObject {
             guard let self, !self.pushing else { return }
             self.pushing = true
             defer { self.pushing = false }
-            self.authorizeAndWrite(summary, fingerprint: fp)
+            _ = self.authorizeAndWrite(summary, fingerprint: fp, background: false)
+        }
+    }
+
+    /// Background-safe async export returning a structured outcome for sync scorecards.
+    /// When `background` is true, avoids prompting HealthKit authorization sheets off-screen
+    /// and cleanly defers when the HealthKit store is locked (retrying on next unlock).
+    @discardableResult
+    func pushAsync(_ summary: Summary, force: Bool = false, background: Bool = false) async -> HealthExportOutcome {
+        guard enabled else { return .disabled }
+        guard summary.error == nil else { return .skipped }
+        guard HKHealthStore.isHealthDataAvailable() else { return .disabled }
+        let fp = Self.fingerprint(summary)
+        if !force, fp == UserDefaults.standard.string(forKey: Self.fingerprintKey) {
+            return .skipped
+        }
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else { continuation.resume(returning: .skipped); return }
+                guard !self.pushing else { continuation.resume(returning: .skipped); return }
+                self.pushing = true
+                defer { self.pushing = false }
+                let outcome = self.authorizeAndWrite(summary, fingerprint: fp, background: background)
+                continuation.resume(returning: outcome)
+            }
         }
     }
 
@@ -138,29 +185,46 @@ final class HealthExport: ObservableObject {
         }
     }
 
-    private func authorizeAndWrite(_ summary: Summary, fingerprint fp: String) {
-        let group = DispatchGroup()
-        var authError: Error?
-        var authOK = false
-        group.enter()
-        authorize { ok, error in
-            authOK = ok
-            authError = error
-            group.leave()
-        }
-        group.wait()
-        if let authError {
-            DispatchQueue.main.async { self.status = authError.localizedDescription }
-            return
-        }
-        guard authOK else {
-            DispatchQueue.main.async { self.status = "Apple Health write access was not granted." }
-            return
+    private static func isProtectedDataError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == HKError.errorDomain
+            && nsError.code == HKError.errorDatabaseInaccessible.rawValue
+    }
+
+    @discardableResult
+    private func authorizeAndWrite(_ summary: Summary, fingerprint fp: String, background: Bool) -> HealthExportOutcome {
+        if background {
+            // Never present a HealthKit authorization sheet headless in the background.
+            let hasAuthorizedType = Self.shareTypes.contains(where: canShare)
+            guard hasAuthorizedType else {
+                dlog("health", "background export skipped: no Apple Health share types authorized yet")
+                return .disabled
+            }
+        } else {
+            let group = DispatchGroup()
+            var authError: Error?
+            var authOK = false
+            group.enter()
+            authorize { ok, error in
+                authOK = ok
+                authError = error
+                group.leave()
+            }
+            group.wait()
+            if let authError {
+                DispatchQueue.main.async { self.status = authError.localizedDescription }
+                dlog("health", "authorization error: \(authError.localizedDescription)")
+                return .error
+            }
+            guard authOK else {
+                DispatchQueue.main.async { self.status = "Apple Health write access was not granted." }
+                return .disabled
+            }
         }
 
         let samples = buildSamples(summary)
         let workouts = plannedWorkouts(summary.workouts)
-        dlog("health", "export \(samples.count) samples, \(workouts.count) workouts")
+        dlog("health", "export \(samples.count) samples, \(workouts.count) workouts (background=\(background))")
         let types = Self.reconciliationTypes(canShare: canShare)
         let collect = DispatchGroup()
         let collectionLock = NSLock()
@@ -178,13 +242,19 @@ final class HealthExport: ObservableObject {
         }
         collect.wait()
         if let queryError {
+            if Self.isProtectedDataError(queryError) {
+                UserDefaults.standard.set(true, forKey: Self.pendingExportKey)
+                dlog("health", "export deferred: Apple Health locked while in background; will export on next unlock")
+                return .deferred
+            }
             DispatchQueue.main.async { self.status = queryError.localizedDescription }
-            return
+            dlog("health", "export query failed: \(queryError.localizedDescription)")
+            return .error
         }
         // Even a now-empty export must reconcile legacy HRV records.
         if samples.isEmpty, workouts.isEmpty, ours.isEmpty {
             DispatchQueue.main.async { self.status = "Nothing to export. Check Apple Health permissions for Open Oura." }
-            return
+            return .skipped
         }
 
         let wantedIDs = Set(samples.compactMap(Self.syncID) + workouts.map(\.syncID))
@@ -226,16 +296,27 @@ final class HealthExport: ObservableObject {
             }
         }
         let added = freshSamples.count + freshWorkouts.count
-        DispatchQueue.main.async {
-            if let writeError {
+        if let writeError {
+            if Self.isProtectedDataError(writeError) {
+                UserDefaults.standard.set(true, forKey: Self.pendingExportKey)
+                dlog("health", "export write deferred: Apple Health locked; will export on next unlock")
+                return .deferred
+            }
+            DispatchQueue.main.async {
                 self.status = writeError.localizedDescription
                 dlog("health", "export failed: \(writeError)")
-            } else {
-                UserDefaults.standard.set(fp, forKey: Self.fingerprintKey)
-                self.status = "Exported \(added) new, removed \(stale.count) stale."
-                dlog("health", self.status)
             }
+            return .error
         }
+
+        UserDefaults.standard.removeObject(forKey: Self.pendingExportKey)
+        UserDefaults.standard.set(fp, forKey: Self.fingerprintKey)
+        let message = "Exported \(added) new, removed \(stale.count) stale."
+        dlog("health", message)
+        DispatchQueue.main.async {
+            self.status = message
+        }
+        return .ok
     }
 
     private func allOurs(_ type: HKSampleType, completion: @escaping ([HKObject], Error?) -> Void) {

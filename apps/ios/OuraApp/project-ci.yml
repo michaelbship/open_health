@@ -51,6 +51,9 @@ targets:
       - path: HeartRate.swift
       - path: Theme.swift
       - path: BLETransport.swift
+      - path: CentralManagerCoordinator.swift
+      - path: AccessorySetupCoordinator.swift
+      - path: SyncTelemetry.swift
       - path: RingSync.swift
       - path: ProfileSettings.swift
       - path: ModelProgress.swift
@@ -64,6 +67,10 @@ targets:
       - path: Assets.xcassets
     dependencies:
       - sdk: HealthKit.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: UserNotifications.framework
+      - sdk: AccessorySetupKit.framework
+        weak: true
       - framework: ../OuraCore.xcframework
         embed: false
 
