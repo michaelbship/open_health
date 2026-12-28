@@ -1,3 +1,4 @@
+import BackgroundTasks
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -173,6 +174,7 @@ struct SyncView: View {
     @State private var key = Keychain.loadKey() ?? ""
     @ObservedObject private var diag = RingDiag.shared
     @ObservedObject private var store = DiagStore.shared
+    @ObservedObject private var ask = AccessorySetupCoordinator.shared
     @State private var diagnosticFile: URL?
     @State private var showKey = false
     @State private var clockReport: String?
@@ -225,6 +227,7 @@ struct SyncView: View {
                     if ring.connectionIssue != nil { syncStatus }
                     else { preparation }
                     if !ring.busy { pairingKey }
+                    if ask.isSupported { backgroundWakeSection }
                     connection
                     support
                     BuildStamp()
@@ -359,18 +362,118 @@ struct SyncView: View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 keyFocused = false
-                Task { if let minted = await ring.pair() { key = minted } }
+                StaleSyncNotifier.shared.requestAuthorizationIfNeeded()
+                Task {
+                    if ask.isSupported,
+                       !ask.hasAuthorizedAccessory,
+                       !CentralManagerCoordinator.shared.hasLegacyBluetoothAuthorization {
+                        guard let picked = await ask.presentPicker() else {
+                            ring.status = "Select your Oura ring in the iOS accessory picker to pair."
+                            return
+                        }
+                        ring.rememberPeripheral(picked)
+                    }
+                    if let minted = await ring.pair() { key = minted }
+                }
             } label: {
                 (Text("No key? ").foregroundStyle(Obs.ink2)
                  + Text("Pair a factory-reset ring").foregroundStyle(Obs.ink).underline())
                     .font(.footnote)
             }
             .buttonStyle(.plain)
-            .disabled(ring.busy)
+            .disabled(ring.busy || ask.isPresentingPicker)
             Text("Write the new key down: it cannot be read back from the ring.")
                 .font(.footnote)
                 .foregroundStyle(Obs.muted)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// iOS 18+/26+ AccessorySetupKit authorization so CoreBluetooth state restoration
+    /// can relaunch Open Oura in the background when the ring is nearby.
+    private var backgroundWakeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if ask.hasAuthorizedAccessory {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Obs.good)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Background wake enabled")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Obs.ink)
+                            Spacer()
+                            Button("Change") {
+                                keyFocused = false
+                                Task {
+                                    await ask.removeAuthorizedAccessory()
+                                    if let id = await ask.presentPicker() {
+                                        ring.rememberPeripheral(id)
+                                        ring.scheduleNextBackgroundRefresh()
+                                    }
+                                }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Obs.ink2)
+                            .disabled(ring.busy || ask.isPresentingPicker)
+                        }
+                        Text("\(ask.authorizedDisplayName ?? "Oura Ring") is authorized via AccessorySetupKit so iOS can wake Open Oura automatically in the background.")
+                            .font(.footnote)
+                            .foregroundStyle(Obs.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Obs.rule.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
+            } else {
+                Button {
+                    keyFocused = false
+                    StaleSyncNotifier.shared.requestAuthorizationIfNeeded()
+                    Task {
+                        if let id = await ask.presentPicker() {
+                            ring.rememberPeripheral(id)
+                            ring.scheduleNextBackgroundRefresh()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        if ask.isPresentingPicker {
+                            ProgressView().tint(Obs.ink)
+                        } else {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                        }
+                        Text("Enable background wake (AccessorySetupKit)")
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Obs.muted)
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Obs.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                    .background(Obs.rule.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Obs.rule))
+                }
+                .buttonStyle(.plain)
+                .disabled(ring.busy || ask.isPresentingPicker)
+
+                Text("Authorizes your ring with iOS so background sync can wake Open Oura while locked. Works with an existing pairing key — no factory reset needed.")
+                    .font(.footnote)
+                    .foregroundStyle(Obs.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let askError = ask.lastError, !askError.isEmpty {
+                Text(askError)
+                    .font(.footnote)
+                    .foregroundStyle(Obs.bad)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -392,7 +495,7 @@ struct SyncView: View {
                         .font(.subheadline).foregroundStyle(Obs.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                     if ring.busy {
-                        Text("Keep the app open. If the connection drops, sync resumes automatically.")
+                        Text("Sync continues if you lock your iPhone. If the connection drops, sync resumes automatically.")
                             .font(.footnote).foregroundStyle(Obs.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -419,7 +522,17 @@ struct SyncView: View {
             } else {
                 Button {
                     keyFocused = false
+                    StaleSyncNotifier.shared.requestAuthorizationIfNeeded()
                     Task {
+                        if ask.isSupported,
+                           !ask.hasAuthorizedAccessory,
+                           !CentralManagerCoordinator.shared.hasLegacyBluetoothAuthorization {
+                            guard let picked = await ask.presentPicker() else {
+                                ring.status = "Select your Oura ring in the iOS accessory picker to connect."
+                                return
+                            }
+                            ring.rememberPeripheral(picked)
+                        }
                         if let report = await ring.run(keyHex: key) { onSynced(report) }
                     }
                 } label: {
@@ -433,7 +546,7 @@ struct SyncView: View {
                     .background(validKey ? Obs.ink : Obs.rule, in: RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
-                .disabled(!validKey)
+                .disabled(!validKey || ask.isPresentingPicker)
                 Text("Your first sync may take a few minutes.")
                     .font(.footnote).foregroundStyle(Obs.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -593,6 +706,7 @@ private struct TechnicalReportsView: View {
     @ObservedObject private var diag = RingDiag.shared
     @ObservedObject private var store = DiagStore.shared
     @State private var copied: String?
+    @State private var scorecardsText: String?
 
     var body: some View {
         ScrollView {
@@ -618,6 +732,12 @@ private struct TechnicalReportsView: View {
                 section("Ring clock", copy: clockReport) {
                     Text(clockReport ?? "No summary rendered yet.")
                         .font(.caption.monospaced()).foregroundStyle(clockReport == nil ? Obs.muted : Obs.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                section("Sync scorecards", copy: scorecardsText) {
+                    Text(scorecardsText ?? "No sync runs recorded yet.")
+                        .font(.caption.monospaced()).foregroundStyle(scorecardsText == nil ? Obs.muted : Obs.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -689,7 +809,10 @@ private struct TechnicalReportsView: View {
         .background(Obs.paper)
         .navigationTitle("Technical reports")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if clockReport == nil { clockReport = await Task.detached { ClockReport.text() }.value } }
+        .task {
+            if clockReport == nil { clockReport = await Task.detached { ClockReport.text() }.value }
+            scorecardsText = SyncScorecardStore.shared.formattedDump()
+        }
     }
 
     private func section<Content: View>(_ title: String, copy: String?, @ViewBuilder content: () -> Content) -> some View {
@@ -813,7 +936,7 @@ struct RootView: View {
     @State private var isRefreshingSummary = false
     @State private var automaticSyncRequested = false
     @State private var reloadPending = false
-    @StateObject private var ring = RingSync()
+    @ObservedObject private var ring = RingSync.shared
     @StateObject private var modelProgress = ModelProgress()
     private func f(_ v: Double?, _ fallback: String = "–") -> String {
         v.map { "\(Int($0))" } ?? fallback
@@ -1272,8 +1395,57 @@ struct BuildStamp: View {
     }
 }
 
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        DiagStore.shared.bootstrap()
+        Keychain.migrateAccessibilityIfNeeded()
+
+        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if !isTesting {
+            BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: BackgroundSyncPolicy.bgTaskIdentifier,
+                using: nil
+            ) { task in
+                guard let refreshTask = task as? BGAppRefreshTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Task { @MainActor in
+                    await RingSync.shared.handleBackgroundRefreshTask(refreshTask)
+                }
+            }
+        }
+
+        // Wire restored / passive background connect handling BEFORE creating CBCentralManager
+        // so CoreBluetooth state restoration callbacks are never missed on background relaunch.
+        CentralManagerCoordinator.shared.onBackgroundPeripheralConnected = { peripheral, trigger in
+            Task { @MainActor in
+                await RingSync.shared.runOnConnectedPeripheral(peripheral, trigger: trigger)
+            }
+        }
+
+        if !isTesting {
+            AccessorySetupCoordinator.shared.activate()
+
+            let restoredIDs = launchOptions?[.bluetoothCentrals] as? [String] ?? []
+            let reason = restoredIDs.isEmpty
+                ? "app-launch"
+                : "launch-state-restoration(\(restoredIDs.joined(separator: ",")))"
+            CentralManagerCoordinator.shared.ensureStarted(reason: reason, sync: true)
+
+            Task { @MainActor in
+                RingSync.shared.scheduleNextBackgroundRefresh()
+            }
+        }
+        return true
+    }
+}
+
 @main
 struct OuraApp: App {
-    init() { DiagStore.shared.bootstrap() }
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     var body: some Scene { WindowGroup { RootView() } }
 }
