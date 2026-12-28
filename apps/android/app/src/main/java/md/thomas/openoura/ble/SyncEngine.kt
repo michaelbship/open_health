@@ -1,6 +1,7 @@
 package md.thomas.openoura.ble
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.store.DB
 import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.RingKeyStore
+import md.thomas.openoura.store.SummaryCache
 import md.thomas.openoura.store.isValidRingKey
 import md.thomas.openoura.store.secretFingerprint
 import uniffi.oura_core.BleWriter
@@ -22,6 +24,9 @@ import uniffi.oura_core.PairReport
 import uniffi.oura_core.RingSession
 import uniffi.oura_core.SyncProgressListener
 import uniffi.oura_core.SyncReport
+import java.time.LocalDate
+import java.time.LocalTime
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -45,6 +50,10 @@ class SyncEngine(private val context: Context) {
     private var smoothedBytesPerSecond: Double? = null
     private var markedIncompleteThisRun = false
 
+    /** Timestamp of the [ScorecardEntry] written by the most recent [run], for post-sync updates. */
+    var lastScorecardTsMs: Long? = null
+        internal set
+
     companion object {
         /**
          * A launch/foreground refresh is useful, but reconnecting twice while someone
@@ -61,7 +70,7 @@ class SyncEngine(private val context: Context) {
         const val MANUAL_MAX_ATTEMPTS = 6
 
         /**
-         * The scheduled 6-hour run is patient about a ring that is momentarily unreachable:
+         * Fallback retry policy for scheduled runs when no bonded ring exists yet:
          * exponential backoff before attempts 2..5 — 5 s, 10 s, 20 s, 40 s — each capped at
          * one minute. Attempt 1 has no preceding wait, so [SCHEDULED_BACKOFF] is only ever
          * asked for attempt >= 2.
@@ -70,6 +79,56 @@ class SyncEngine(private val context: Context) {
             min(60_000L, 5_000L shl (attempt - 2))
         }
         const val SCHEDULED_MAX_ATTEMPTS = 5
+
+        /**
+         * When a bonded ring is present, scheduled background syncs use a single patient
+         * controller-level `autoConnect = true` wait capped at 6 minutes (leaving ample
+         * headroom inside WorkManager's 10-minute budget for the drain + Health Connect export).
+         */
+        const val SCHEDULED_AUTOCONNECT_TIMEOUT_MS = 6L * 60 * 1000
+        const val SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS = 1
+
+        internal data class ConnectPolicy(
+            val maxAttempts: Int,
+            val autoConnect: Boolean,
+            val connectTimeoutMs: Long,
+        )
+
+        internal fun resolveConnectPolicy(
+            source: String,
+            defaultMaxAttempts: Int,
+            hasBondedRing: Boolean,
+        ): ConnectPolicy =
+            if (source == RingSyncWorker.SOURCE_SCHEDULED && hasBondedRing) {
+                ConnectPolicy(
+                    maxAttempts = SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS,
+                    autoConnect = true,
+                    connectTimeoutMs = SCHEDULED_AUTOCONNECT_TIMEOUT_MS,
+                )
+            } else {
+                ConnectPolicy(
+                    maxAttempts = defaultMaxAttempts,
+                    autoConnect = false,
+                    connectTimeoutMs = BleTransport.DEFAULT_TIMEOUT_MS,
+                )
+            }
+
+        internal fun classifyOutcome(error: Throwable?): String = when (error) {
+            null -> SyncScorecard.errorOutcome("unknown")
+            is BleError.TimedOut -> SyncScorecard.OUTCOME_TIMEOUT
+            is BleError.PoweredOff -> SyncScorecard.errorOutcome("bt_off")
+            is BleError.MissingPermission -> SyncScorecard.errorOutcome("no_perm")
+            is BleError.Disconnected -> SyncScorecard.errorOutcome("disconnected")
+            is BleError.Busy -> SyncScorecard.errorOutcome("busy")
+            is BleError.NotFound -> SyncScorecard.errorOutcome("not_found")
+            is BleError.NoWriteCharacteristic -> SyncScorecard.errorOutcome("no_write_char")
+            is BleError.Gatt -> SyncScorecard.errorOutcome(error.message ?: "gatt")
+            else -> {
+                val msg = error.message ?: error.javaClass.simpleName
+                if (isAuthenticationFailure(msg)) SyncScorecard.OUTCOME_AUTH_FAILED
+                else SyncScorecard.errorOutcome(msg)
+            }
+        }
 
         // Process-wide single-flight across the periodic worker, the app-start/manual
         // one-shots, database export/import, and any overlap between them. tryLock() == false
@@ -125,6 +184,32 @@ class SyncEngine(private val context: Context) {
 
     private fun clearIncompleteSync() {
         Prefs.of(context).edit().remove(Prefs.SYNC_INCOMPLETE).apply()
+    }
+
+    /**
+     * Only send `check_sleep_analysis(force = true)` on foreground interactive syncs from
+     * 05:00 local onward when today's wake night is not in [SummaryCache] yet — never during
+     * scheduled background syncs or middle-of-the-night phone checks.
+     */
+    private fun shouldForceSleepCheck(source: String): Boolean {
+        if (source == RingSyncWorker.SOURCE_SCHEDULED) return false
+        if (LocalTime.now().hour < 5) return false
+        val today = LocalDate.now().toString()
+        val nights = SummaryCache.load(context)?.nights ?: return true
+        val hasToday = nights.any { night ->
+            val wake = night.wakeYmd ?: run {
+                val onset = night.ymd ?: return@any false
+                val s = night.start
+                val e = night.end
+                if (s != null && e != null && e < s) {
+                    runCatching { LocalDate.parse(onset).plusDays(1).toString() }.getOrDefault(onset)
+                } else {
+                    onset
+                }
+            }
+            wake == today
+        }
+        return !hasToday
     }
 
     /**
@@ -259,8 +344,16 @@ class SyncEngine(private val context: Context) {
         backoff: (attempt: Int) -> Long,
         onStatus: (String) -> Unit,
     ): SyncReport? {
+        lastScorecardTsMs = null
         if (!runLock.tryLock()) {
             log("sync", "run source=$source skipped — a sync is already in progress")
+            recordScorecard(
+                trigger = source,
+                screenOn = SyncScorecard.isScreenOn(context),
+                connectWaitMs = 0L,
+                drainMs = 0L,
+                outcome = SyncScorecard.OUTCOME_SKIPPED,
+            )
             return null
         }
         try {
@@ -268,6 +361,33 @@ class SyncEngine(private val context: Context) {
         } finally {
             runLock.unlock()
         }
+    }
+
+    private fun recordScorecard(
+        trigger: String,
+        screenOn: Boolean,
+        connectWaitMs: Long,
+        drainMs: Long,
+        eventsSynced: Long = 0L,
+        inserted: Long = 0L,
+        previousSuccessAtMs: Long? = lastSuccessfulSyncAtMs(),
+        outcome: String,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        val entry = ScorecardEntry(
+            tsMs = nowMs,
+            trigger = trigger,
+            screenOn = screenOn,
+            connectWaitMs = connectWaitMs.coerceAtLeast(0L),
+            drainMs = drainMs.coerceAtLeast(0L),
+            eventsSynced = eventsSynced,
+            inserted = inserted,
+            dataAgeHours = SyncScorecard.computeDataAgeHours(previousSuccessAtMs, nowMs),
+            healthExported = SyncScorecard.HEALTH_SKIPPED,
+            outcome = outcome,
+        )
+        SyncScorecard.record(context, entry)
+        lastScorecardTsMs = nowMs
     }
 
     private suspend fun runLocked(
@@ -281,9 +401,20 @@ class SyncEngine(private val context: Context) {
         smoothedBytesPerSecond = null
         markedIncompleteThisRun = false
 
+        val screenOn = SyncScorecard.isScreenOn(context)
+        val previousSuccessAtMs = lastSuccessfulSyncAtMs()
+
         val key = RingKeyStore.load(context)?.trim()
         if (key == null) {
             onStatus("no ring key stored yet — open Sync and paste your 32-hex key")
+            recordScorecard(
+                trigger = source,
+                screenOn = screenOn,
+                connectWaitMs = 0L,
+                drainMs = 0L,
+                previousSuccessAtMs = previousSuccessAtMs,
+                outcome = SyncScorecard.OUTCOME_SKIPPED,
+            )
             return@coroutineScope null
         }
         // A SHA-256-derived fingerprint confirms the *right* key arrived intact without
@@ -292,40 +423,133 @@ class SyncEngine(private val context: Context) {
         if (!isValidRingKey(key)) {
             log("sync", "rejected key: len=${key.length} (need 32 hex chars)")
             onStatus("key must be 32 hex characters")
+            recordScorecard(
+                trigger = source,
+                screenOn = screenOn,
+                connectWaitMs = 0L,
+                drainMs = 0L,
+                previousSuccessAtMs = previousSuccessAtMs,
+                outcome = SyncScorecard.errorOutcome("invalid_key"),
+            )
             return@coroutineScope null
         }
         if (BlePermissions.missing(context).isNotEmpty()) {
             onStatus("Bluetooth permission is required — grant it and try again")
+            recordScorecard(
+                trigger = source,
+                screenOn = screenOn,
+                connectWaitMs = 0L,
+                drainMs = 0L,
+                previousSuccessAtMs = previousSuccessAtMs,
+                outcome = SyncScorecard.errorOutcome("no_perm"),
+            )
             return@coroutineScope null
         }
 
-        // A multi-hour first sync must not die because the screen locked. Unlike iOS's
-        // idle-timer trick this is a real CPU wake lock, so it also survives the app going
-        // to the background alongside the foreground service WorkManager runs us on.
-        WakeLockOwner.acquire(context, "ring-sync")
+        val hasBonded = BleTransport.hasBondedRing(context)
+        val policy = resolveConnectPolicy(source, maxAttempts, hasBonded)
+        if (policy.autoConnect) {
+            log(
+                "sync",
+                "scheduled run with bonded ring — passive autoConnect " +
+                    "(timeout ${policy.connectTimeoutMs / 1000}s, wake lock deferred until GATT connect)"
+            )
+        }
+
+        // Thread-safe wake lock gate: for fast direct connects (autoConnect=false) we hold the
+        // PARTIAL_WAKE_LOCK up front so a long drain survives screen-off. For passive scheduled
+        // autoConnect waits (up to 6 min) we MUST NOT keep the CPU awake while waiting — we
+        // acquire only inside BleTransport's `onConnected` callback, and `closeAndReleaseWakeLock`
+        // guarantees we never leak or underflow if `onConnected` races with `finally`.
+        val wakeLockGate = Any()
+        var wakeLockClosed = false
+        var wakeLockAcquired = false
+
+        fun acquireWakeLockIfOpen() {
+            synchronized(wakeLockGate) {
+                if (wakeLockClosed || wakeLockAcquired) return
+                WakeLockOwner.acquire(context, "ring-sync")
+                wakeLockAcquired = true
+            }
+        }
+
+        fun closeAndReleaseWakeLock() {
+            synchronized(wakeLockGate) {
+                wakeLockClosed = true
+                if (wakeLockAcquired) {
+                    wakeLockAcquired = false
+                    WakeLockOwner.release("ring-sync")
+                }
+            }
+        }
+
+        if (!policy.autoConnect) {
+            acquireWakeLockIfOpen()
+        }
+
         var pump: Job? = null
+        var totalConnectWaitMs = 0L
+        var totalDrainMs = 0L
+        var lastError: Throwable? = null
+        var recorded = false
         try {
             // The drain checkpoints its cursor after every batch, so each retry RESUMES
             // where the link dropped rather than starting over — reconnect-and-retry is
             // safe and cheap. Retries cover both connect failures and mid-sync drops.
-            for (attempt in 1..maxAttempts) {
+            for (attempt in 1..policy.maxAttempts) {
                 if (attempt > 1) {
                     val wait = backoff(attempt)
-                    log("sync", "attempt $attempt/$maxAttempts — resuming from the checkpointed cursor in ${wait / 1000} s")
-                    onStatus("connection lost — resuming (attempt $attempt/$maxAttempts)…")
+                    log("sync", "attempt $attempt/${policy.maxAttempts} — resuming from the checkpointed cursor in ${wait / 1000} s")
+                    onStatus("connection lost — resuming (attempt $attempt/${policy.maxAttempts})…")
                     delay(wait)
                 }
 
-                onStatus(if (attempt == 1) "connecting to ring…" else "reconnecting to ring…")
-                log("sync", "connecting — scanning for the Oura service (name filter 'Oura')…")
+                onStatus(
+                    when {
+                        policy.autoConnect -> "waiting for ring…"
+                        attempt == 1 -> "connecting to ring…"
+                        else -> "reconnecting to ring…"
+                    }
+                )
+                log(
+                    "sync",
+                    if (policy.autoConnect) {
+                        "waiting passively for bonded ring (autoConnect, up to ${policy.connectTimeoutMs / 1000}s)…"
+                    } else {
+                        "connecting — scanning for the Oura service (name filter 'Oura')…"
+                    }
+                )
 
                 // Fresh transport per attempt: the previous link is dead and the
                 // notification stream is per-connection.
                 val t = BleTransport(context, nameContains = "Oura")
                 transport = t
+                val connectStartMs = System.currentTimeMillis()
+                val gattConnectedAtMs = AtomicLong(0L)
                 try {
-                    t.connect()
+                    t.connect(
+                        timeoutMs = policy.connectTimeoutMs,
+                        autoConnect = policy.autoConnect,
+                        onConnected = {
+                            gattConnectedAtMs.compareAndSet(0L, System.currentTimeMillis())
+                            acquireWakeLockIfOpen()
+                        },
+                    )
+                    val connectedAt = gattConnectedAtMs.get()
+                    totalConnectWaitMs += if (connectedAt > 0L) {
+                        connectedAt - connectStartMs
+                    } else {
+                        System.currentTimeMillis() - connectStartMs
+                    }
                 } catch (e: Throwable) {
+                    val connectedAt = gattConnectedAtMs.get()
+                    totalConnectWaitMs += if (connectedAt > 0L) {
+                        connectedAt - connectStartMs
+                    } else {
+                        System.currentTimeMillis() - connectStartMs
+                    }
+                    if (e is CancellationException) throw e
+                    lastError = e
                     log("sync", "BLE connect FAILED: $e")
                     // The ring advertises reliably only ON its charger (low-power adv when
                     // worn), and it has a single BLE link — a phone running the official app
@@ -346,22 +570,41 @@ class SyncEngine(private val context: Context) {
                     t.notifications().consumeEach { session.pushFrame(it) }
                 }
 
+                val forceSleepCheck = shouldForceSleepCheck(source)
                 onStatus("syncing…")
-                log("sync", "starting FFI sync() — authenticate, app stream, then event drain")
+                log(
+                    "sync",
+                    "starting FFI syncWithSleepCheck(force=$forceSleepCheck) — authenticate, app stream, then event drain"
+                )
+                val drainStartMs = System.currentTimeMillis()
                 try {
                     val report = withContext(Dispatchers.IO) {
-                        session.sync(
+                        session.syncWithSleepCheck(
                             dbPath = DB.writePath(context),
                             keyHex = key,
+                            forceSleepCheck = forceSleepCheck,
                             progress = ProgressBridge(onStatus),
                         )
                     }
+                    totalDrainMs += System.currentTimeMillis() - drainStartMs
                     RingKeyStore.save(context, key)
                     val completedAt = System.currentTimeMillis()
                     Prefs.of(context).edit()
                         .putLong(Prefs.LAST_SUCCESSFUL_SYNC_AT, completedAt)
                         .remove(Prefs.SYNC_INCOMPLETE)
                         .apply()
+                    StaleSyncAlert.onSyncSucceeded(context)
+                    recordScorecard(
+                        trigger = source,
+                        screenOn = screenOn,
+                        connectWaitMs = totalConnectWaitMs,
+                        drainMs = totalDrainMs,
+                        eventsSynced = report.eventsSynced.toLong(),
+                        inserted = report.inserted.toLong(),
+                        previousSuccessAtMs = previousSuccessAtMs,
+                        outcome = SyncScorecard.OUTCOME_OK,
+                    )
+                    recorded = true
                     log(
                         "sync",
                         "OK — serial=${report.serial} inserted=${report.inserted} " +
@@ -370,6 +613,9 @@ class SyncEngine(private val context: Context) {
                     onStatus("synced — ${report.inserted} new events from ${report.serial}")
                     return@coroutineScope report
                 } catch (e: Throwable) {
+                    totalDrainMs += System.currentTimeMillis() - drainStartMs
+                    if (e is CancellationException) throw e
+                    lastError = e
                     // The Rust layer packs the diagnostic detail (auth state, missing
                     // summary, cursor) into this message — log it verbatim.
                     val message = e.message ?: e.toString()
@@ -396,6 +642,15 @@ class SyncEngine(private val context: Context) {
                         log("sync", "not retrying: auth rejection is deterministic")
                         // Deterministic rejection — an eager resume would just re-fail.
                         clearIncompleteSync()
+                        recordScorecard(
+                            trigger = source,
+                            screenOn = screenOn,
+                            connectWaitMs = totalConnectWaitMs,
+                            drainMs = totalDrainMs,
+                            previousSuccessAtMs = previousSuccessAtMs,
+                            outcome = SyncScorecard.OUTCOME_AUTH_FAILED,
+                        )
+                        recorded = true
                         return@coroutineScope null
                     }
                     onStatus("sync interrupted: $message")
@@ -409,19 +664,41 @@ class SyncEngine(private val context: Context) {
                     "automatic" -> "automatic sync couldn't reach the ring — tap the sync icon for details"
                     "resume" -> "couldn't resume the interrupted sync — it will retry when you return to the app"
                     "scheduled" -> "scheduled sync couldn't reach the ring — it will try again in a few hours"
-                    else -> "sync failed after $maxAttempts attempts — progress is saved, run sync again to resume"
+                    else -> "sync failed after ${policy.maxAttempts} attempts — progress is saved, run sync again to resume"
                 }
             )
-            log("sync", "giving up after $maxAttempts attempts — cursor is checkpointed, next sync resumes")
+            log("sync", "giving up after ${policy.maxAttempts} attempts — cursor is checkpointed, next sync resumes")
+            recordScorecard(
+                trigger = source,
+                screenOn = screenOn,
+                connectWaitMs = totalConnectWaitMs,
+                drainMs = totalDrainMs,
+                previousSuccessAtMs = previousSuccessAtMs,
+                outcome = classifyOutcome(lastError),
+            )
+            recorded = true
             return@coroutineScope null
         } finally {
+            if (!recorded) {
+                recordScorecard(
+                    trigger = source,
+                    screenOn = screenOn,
+                    connectWaitMs = totalConnectWaitMs,
+                    drainMs = totalDrainMs,
+                    previousSuccessAtMs = previousSuccessAtMs,
+                    outcome = SyncScorecard.errorOutcome("cancelled"),
+                )
+            }
             // Cancel the pump and drop the ring's single BLE link before releasing the lock:
             // holding it would stop the ring advertising for the official app, the Mac, AND
             // our own next scan (it would look like "no ring advertisement seen").
-            pump?.cancelAndJoin()
-            WakeLockOwner.release("ring-sync")
-            transport?.shutdown()
-            transport = null
+            try {
+                pump?.cancelAndJoin()
+            } finally {
+                closeAndReleaseWakeLock()
+                transport?.shutdown()
+                transport = null
+            }
         }
     }
 

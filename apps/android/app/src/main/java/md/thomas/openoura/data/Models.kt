@@ -63,6 +63,7 @@ data class NightSeries(
 data class NightRow(
     val date: String? = null,
     val ymd: String? = null,
+    @SerialName("wake_ymd") val wakeYmd: String? = null,
     @SerialName("start_ds") val startDs: Long? = null,
     @SerialName("end_ds") val endDs: Long? = null,
     @SerialName("raw_start_ds") val rawStartDs: Long? = null,

@@ -1,30 +1,36 @@
 package md.thomas.openoura.ble
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.work.ForegroundInfo
+import md.thomas.openoura.MainActivity
 import md.thomas.openoura.R
 
 /**
- * The single ongoing notification shown while a sync is running. WorkManager runs the sync
- * on its own foreground service, so — unlike the old standalone RingSyncService — this only
- * has to build the notification and the [ForegroundInfo] the worker hands to `setForeground`.
- *
- * The notification is deliberately minimal: the platform requires one for a foreground
- * service, and it lets the user know the app is talking to the ring. It is `setOngoing`, so
- * it clears the moment the worker finishes.
+ * Sync notifications:
+ *  1. The ongoing low-importance notification shown while [RingSyncWorker] runs on
+ *     WorkManager's foreground service (`setOngoing(true)`, clears when the worker finishes).
+ *  2. A dismissible default-importance alert posted by [StaleSyncAlert] if the ring hasn't
+ *     synced in 36+ hours (Oura Ring 5 holds ~72 hours of onboard data).
  */
 object SyncNotifications {
     const val ID = 1
+    const val STALE_ALERT_ID = 2
     private const val CHANNEL = "ring-sync"
+    private const val ALERT_CHANNEL = "ring-sync-alerts"
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = context.getSystemService(NotificationManager::class.java)
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(CHANNEL) != null) return
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Ring sync", NotificationManager.IMPORTANCE_LOW).apply {
@@ -34,6 +40,22 @@ object SyncNotifications {
         )
     }
 
+    fun ensureAlertChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(ALERT_CHANNEL) != null) return
+        nm.createNotificationChannel(
+            NotificationChannel(ALERT_CHANNEL, "Sync Alerts", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Notifies you when your ring hasn't synced in 36+ hours so recent nights aren't overwritten."
+            }
+        )
+    }
+
+    fun canPostNotifications(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+
     fun build(context: Context, text: String): Notification {
         ensureChannel(context)
         return Notification.Builder(context, CHANNEL)
@@ -42,6 +64,35 @@ object SyncNotifications {
             .setSmallIcon(R.drawable.ic_sync)
             .setOngoing(true)
             .build()
+    }
+
+    fun buildStaleAlert(context: Context, staleHours: Long): Notification {
+        ensureAlertChannel(context)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            STALE_ALERT_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val body = "Open the app or place your ring on its charger so recent nights aren't overwritten."
+        return Notification.Builder(context, ALERT_CHANNEL)
+            .setContentTitle("Ring hasn't synced in $staleHours hours")
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setSmallIcon(R.drawable.ic_sync)
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+            .setOngoing(false)
+            .build()
+    }
+
+    fun cancelStaleAlert(context: Context) {
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)?.cancel(STALE_ALERT_ID)
+        }
     }
 
     /**
