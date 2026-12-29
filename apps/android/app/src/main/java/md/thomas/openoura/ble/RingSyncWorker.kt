@@ -1,7 +1,9 @@
 package md.thomas.openoura.ble
 
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ForegroundInfo
@@ -29,6 +31,8 @@ import uniffi.oura_core.SyncReport
  * The `source` input selects the connect / retry policy:
  *  - `scheduled` → 1 patient 6-min passive `autoConnect = true` wait when bonded (or 5-attempt
  *                  exponential backoff fallback if not yet bonded)
+ *  - `presence`  → 1 patient 3-min passive `autoConnect = true` wait when bonded (triggered
+ *                  by [RingCompanionDeviceService] when the ring appears in BLE range)
  *  - `automatic` → the cooldown/resume decision in [SyncEngine.syncAutomaticallyIfNeeded]
  *  - `manual`    → 6 attempts, fixed 3 s (unchanged from the old foreground behaviour)
  *
@@ -48,23 +52,55 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     override suspend fun doWork(): Result = coroutineScope {
         val source = inputData.getString(KEY_SOURCE) ?: SOURCE_SCHEDULED
-        // Promote to a foreground service up front so the ongoing notification shows for the
-        // whole run and the drain is not killed when the app leaves the foreground.
-        runCatching { setForeground(getForegroundInfo()) }
-            .onFailure { log("sync", "setForeground failed ($it) — continuing without it") }
+        val foregroundApp = isAppInForeground()
+        val hasCompanion = CompanionSyncManager.hasActiveAssociation(applicationContext)
+        val promote = shouldPromoteToForeground(
+            source = source,
+            isForegroundApp = foregroundApp,
+            hasCompanionAssociation = hasCompanion,
+            sdkInt = Build.VERSION.SDK_INT,
+        )
+        // Only promote to a `connectedDevice` foreground service when Android allows it
+        // (API < 31, app currently foreground, manual run, or an active CompanionDeviceManager
+        // association). Calling setForeground from a background scheduled run without CDM on
+        // Android 12+ triggers ForegroundServiceStartNotAllowedException and kills the worker.
+        var inForeground = false
+        if (promote) {
+            log(
+                "sync",
+                "promoting worker to foreground service (source=$source, fgApp=$foregroundApp, cdm=$hasCompanion)",
+            )
+            runCatching { setForeground(getForegroundInfo()) }
+                .onSuccess { inForeground = true }
+                .onFailure {
+                    if (it is CancellationException) {
+                        log("sync", "worker cancelled during setForeground (stopReason=${currentStopReason()})")
+                        throw it
+                    }
+                    log("sync", "setForeground failed ($it) — continuing without it")
+                }
+        } else {
+            log(
+                "sync",
+                "running as standard background worker (no companion association; source=$source, fgApp=$foregroundApp)",
+            )
+        }
 
         // The engine's onStatus fires synchronously — sometimes from a tokio callback thread
         // — so it can't call the suspending setProgress directly. Funnel status lines through
         // a conflated channel and drain them on this worker coroutine, updating WorkManager
-        // progress (which the UI observes) and the ongoing notification in step.
+        // progress (which the UI observes) and — when running in the foreground — the ongoing
+        // notification in step.
         val statuses = Channel<String>(Channel.CONFLATED)
         val publisher = launch {
             for (status in statuses) {
                 lastStatus = status
                 runCatching { setProgress(workDataOf(KEY_STATUS to status)) }
-                runCatching {
-                    val nm = applicationContext.getSystemService(NotificationManager::class.java)
-                    nm?.notify(SyncNotifications.ID, SyncNotifications.build(applicationContext, status))
+                if (inForeground) {
+                    runCatching {
+                        val nm = applicationContext.getSystemService(NotificationManager::class.java)
+                        nm?.notify(SyncNotifications.ID, SyncNotifications.build(applicationContext, status))
+                    }
                 }
             }
         }
@@ -80,6 +116,12 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     onStatus = onStatus,
                 )
                 SOURCE_AUTOMATIC -> engine.syncAutomaticallyIfNeeded(onStatus = onStatus)
+                SOURCE_PRESENCE -> engine.run(
+                    maxAttempts = SyncEngine.SCHEDULED_MAX_ATTEMPTS,
+                    source = SOURCE_PRESENCE,
+                    backoff = SyncEngine.SCHEDULED_BACKOFF,
+                    onStatus = onStatus,
+                )
                 else -> engine.run(
                     maxAttempts = SyncEngine.SCHEDULED_MAX_ATTEMPTS,
                     source = SOURCE_SCHEDULED,
@@ -88,6 +130,15 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 )
             }
         } catch (e: CancellationException) {
+            val reason = currentStopReason()
+            log("sync", "worker cancelled (stopReason=$reason)")
+            engine.lastScorecardTsMs?.let { ts ->
+                SyncScorecard.updateOutcome(
+                    applicationContext,
+                    ts,
+                    SyncScorecard.cancelledOutcome(reason),
+                )
+            }
             StaleSyncAlert.checkAndNotify(applicationContext)
             throw e
         } finally {
@@ -98,6 +149,9 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         if (report != null) {
             StaleSyncAlert.onSyncSucceeded(applicationContext)
             exportSummaryInBackground(engine.lastScorecardTsMs)
+            if (!tags.contains(SyncScheduler.TAG_PRESENCE_FOLLOWUP)) {
+                SyncScheduler.cancelPresenceFollowUp(applicationContext)
+            }
         } else {
             StaleSyncAlert.checkAndNotify(applicationContext)
         }
@@ -135,6 +189,18 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         }
     }
 
+    private fun currentStopReason(): Int = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) stopReason else -1
+    }.getOrDefault(-1)
+
+    private fun isAppInForeground(): Boolean = try {
+        val info = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(info)
+        info.importance in 1..ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    } catch (_: Exception) {
+        false
+    }
+
     private fun successData(report: SyncReport): Data = workDataOf(
         KEY_OK to true,
         KEY_STATUS to lastStatus,
@@ -148,6 +214,7 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         const val SOURCE_SCHEDULED = "scheduled"
         const val SOURCE_AUTOMATIC = "automatic"
         const val SOURCE_MANUAL = "manual"
+        const val SOURCE_PRESENCE = "presence"
 
         const val KEY_SOURCE = "source"
         const val KEY_STATUS = "status"
@@ -156,6 +223,23 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         const val KEY_EVENTS = "events"
         const val KEY_INSERTED = "inserted"
         const val KEY_CURSOR = "cursor"
+
+        /**
+         * Pure policy gating WorkManager `setForeground(connectedDevice)`. On Android 12+
+         * (API 31+), starting a foreground service from the background without an active
+         * CompanionDeviceManager association fails with ForegroundServiceStartNotAllowedException
+         * and causes WorkManager to cancel the run at 0.0 s.
+         */
+        internal fun shouldPromoteToForeground(
+            source: String,
+            isForegroundApp: Boolean,
+            hasCompanionAssociation: Boolean,
+            sdkInt: Int,
+        ): Boolean =
+            sdkInt < Build.VERSION_CODES.S ||
+                isForegroundApp ||
+                source == SOURCE_MANUAL ||
+                hasCompanionAssociation
     }
 }
 

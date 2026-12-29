@@ -88,6 +88,13 @@ class SyncEngine(private val context: Context) {
         const val SCHEDULED_AUTOCONNECT_TIMEOUT_MS = 6L * 60 * 1000
         const val SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS = 1
 
+        /**
+         * Presence-triggered runs (from Android's CompanionDeviceService when the ring enters
+         * BLE range) also use a single passive `autoConnect = true` wait, capped at 3 minutes
+         * since the ring was just observed nearby.
+         */
+        const val PRESENCE_AUTOCONNECT_TIMEOUT_MS = 3L * 60 * 1000
+
         internal data class ConnectPolicy(
             val maxAttempts: Int,
             val autoConnect: Boolean,
@@ -98,25 +105,29 @@ class SyncEngine(private val context: Context) {
             source: String,
             defaultMaxAttempts: Int,
             hasBondedRing: Boolean,
-        ): ConnectPolicy =
-            if (source == RingSyncWorker.SOURCE_SCHEDULED && hasBondedRing) {
-                ConnectPolicy(
-                    maxAttempts = SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS,
-                    autoConnect = true,
-                    connectTimeoutMs = SCHEDULED_AUTOCONNECT_TIMEOUT_MS,
-                )
-            } else {
-                ConnectPolicy(
-                    maxAttempts = defaultMaxAttempts,
-                    autoConnect = false,
-                    connectTimeoutMs = BleTransport.DEFAULT_TIMEOUT_MS,
-                )
-            }
+        ): ConnectPolicy = when {
+            source == RingSyncWorker.SOURCE_SCHEDULED && hasBondedRing -> ConnectPolicy(
+                maxAttempts = SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS,
+                autoConnect = true,
+                connectTimeoutMs = SCHEDULED_AUTOCONNECT_TIMEOUT_MS,
+            )
+            source == RingSyncWorker.SOURCE_PRESENCE && hasBondedRing -> ConnectPolicy(
+                maxAttempts = SCHEDULED_AUTOCONNECT_MAX_ATTEMPTS,
+                autoConnect = true,
+                connectTimeoutMs = PRESENCE_AUTOCONNECT_TIMEOUT_MS,
+            )
+            else -> ConnectPolicy(
+                maxAttempts = defaultMaxAttempts,
+                autoConnect = false,
+                connectTimeoutMs = BleTransport.DEFAULT_TIMEOUT_MS,
+            )
+        }
 
         internal fun classifyOutcome(error: Throwable?): String = when (error) {
             null -> SyncScorecard.errorOutcome("unknown")
             is BleError.TimedOut -> SyncScorecard.OUTCOME_TIMEOUT
             is BleError.PoweredOff -> SyncScorecard.errorOutcome("bt_off")
+            is BleError.ConnectGattNull -> SyncScorecard.errorOutcome("gatt_null")
             is BleError.MissingPermission -> SyncScorecard.errorOutcome("no_perm")
             is BleError.Disconnected -> SyncScorecard.errorOutcome("disconnected")
             is BleError.Busy -> SyncScorecard.errorOutcome("busy")
@@ -192,7 +203,7 @@ class SyncEngine(private val context: Context) {
      * scheduled background syncs or middle-of-the-night phone checks.
      */
     private fun shouldForceSleepCheck(source: String): Boolean {
-        if (source == RingSyncWorker.SOURCE_SCHEDULED) return false
+        if (source == RingSyncWorker.SOURCE_SCHEDULED || source == RingSyncWorker.SOURCE_PRESENCE) return false
         if (LocalTime.now().hour < 5) return false
         val today = LocalDate.now().toString()
         val nights = SummaryCache.load(context)?.nights ?: return true
@@ -451,7 +462,7 @@ class SyncEngine(private val context: Context) {
         if (policy.autoConnect) {
             log(
                 "sync",
-                "scheduled run with bonded ring — passive autoConnect " +
+                "$source run with bonded ring — passive autoConnect " +
                     "(timeout ${policy.connectTimeoutMs / 1000}s, wake lock deferred until GATT connect)"
             )
         }
@@ -663,7 +674,8 @@ class SyncEngine(private val context: Context) {
                 when (source) {
                     "automatic" -> "automatic sync couldn't reach the ring — tap the sync icon for details"
                     "resume" -> "couldn't resume the interrupted sync — it will retry when you return to the app"
-                    "scheduled" -> "scheduled sync couldn't reach the ring — it will try again in a few hours"
+                    RingSyncWorker.SOURCE_SCHEDULED -> "scheduled sync couldn't reach the ring — it will try again in a few hours"
+                    RingSyncWorker.SOURCE_PRESENCE -> "presence sync couldn't reach the ring — it will try again next time the ring appears"
                     else -> "sync failed after ${policy.maxAttempts} attempts — progress is saved, run sync again to resume"
                 }
             )

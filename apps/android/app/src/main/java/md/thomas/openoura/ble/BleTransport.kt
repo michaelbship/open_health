@@ -57,6 +57,7 @@ object RingUuid {
 
 sealed class BleError(message: String) : Exception(message) {
     object PoweredOff : BleError("Bluetooth is off or not authorized")
+    data object ConnectGattNull : BleError("BluetoothGatt unavailable (connectGatt returned null)")
     object NotFound : BleError("ring service/characteristics not found")
     object NoWriteCharacteristic : BleError("no write characteristic (98ED0002)")
     object Disconnected : BleError("ring disconnected")
@@ -172,6 +173,17 @@ class BleTransport(
          * alone was routinely not enough. Same budget as iOS.
          */
         const val DEFAULT_TIMEOUT_MS = 50_000L
+
+        /**
+         * MAC address of the bonded Oura ring (excluding the charging case), or null when no
+         * bonded ring is present or Bluetooth permission is missing.
+         */
+        @SuppressLint("MissingPermission")
+        fun bondedRingAddress(context: Context, nameContains: String = "Oura"): String? {
+            if (BlePermissions.missing(context).isNotEmpty()) return null
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?
+            return findBondedRing(manager?.adapter, nameContains)?.address
+        }
 
         /**
          * True when a bonded Oura ring (excluding the charging case) is paired on this phone.
@@ -524,7 +536,8 @@ class BleTransport(
         // TRANSPORT_LE avoids a BR/EDR attempt on dual-mode stacks.
         val created = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
         if (created == null) {
-            finishConnect(Result.failure(BleError.PoweredOff))
+            log("ble", "connectGatt(autoConnect=$autoConnect) returned null (adapterEnabled=${adapter?.isEnabled})")
+            finishConnect(Result.failure(BleError.ConnectGattNull))
             return
         }
         synchronized(lock) { gatt = created }
