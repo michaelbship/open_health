@@ -17,6 +17,15 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="30" />
 
+    <!-- Companion Device Manager (API 31+): lets the user associate their ring once so
+         the OS can wake our process on ring presence and exempt background syncs from
+         Doze / Android 12+ background foreground-service restrictions. -->
+    <uses-feature
+        android:name="android.software.companion_device_setup"
+        android:required="false" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+
     <!-- The ring holds a single BLE link and a full history drain can run for
          minutes; a foreground service + partial wake lock keeps it alive, which is
          what the official Android client does (SweetBlue PARTIAL_WAKE_LOCK). -->
@@ -70,5 +79,16 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="connectedDevice"
             tools:node="merge" />
+
+        <!-- Bound by the OS (API 31+) when an associated ring appears in BLE range. -->
+        <service
+            android:name=".ble.RingCompanionDeviceService"
+            android:exported="true"
+            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE"
+            tools:targetApi="s">
+            <intent-filter>
+                <action android:name="android.companion.CompanionDeviceService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

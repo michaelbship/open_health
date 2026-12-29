@@ -24,7 +24,10 @@ import java.util.concurrent.TimeUnit
 object SyncScheduler {
     private const val PERIODIC_NAME = "ring-sync-periodic"
     private const val ONESHOT_NAME = "ring-sync-now"
+    private const val PRESENCE_NAME = "ring-sync-presence"
+    private const val PRESENCE_FOLLOWUP_NAME = "ring-sync-presence-followup"
     private const val TAG = "ring-sync"
+    internal const val TAG_PRESENCE_FOLLOWUP = "ring-sync-presence-followup"
 
     const val PERIOD_HOURS = 3L
 
@@ -56,6 +59,43 @@ object SyncScheduler {
             .build()
         WorkManager.getInstance(context)
             .enqueueUniqueWork(ONESHOT_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Triggered by [RingCompanionDeviceService] when the associated ring enters BLE range
+     * outside the presence cooldown window.
+     */
+    fun syncFromPresence(context: Context) {
+        val request = OneTimeWorkRequestBuilder<RingSyncWorker>()
+            .setInputData(workDataOf(RingSyncWorker.KEY_SOURCE to RingSyncWorker.SOURCE_PRESENCE))
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .addTag(TAG)
+            .build()
+        WorkManager.getInstance(context)
+            .enqueueUniqueWork(PRESENCE_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Schedules a single deferred presence sync once the 45-minute cooldown expires, so an
+     * appearance that arrived too soon after a previous sync isn't lost if the ring stays
+     * nearby (e.g. overnight or on its charger).
+     */
+    fun schedulePresenceFollowUp(context: Context, delayMs: Long) {
+        val request = OneTimeWorkRequestBuilder<RingSyncWorker>()
+            .setInputData(workDataOf(RingSyncWorker.KEY_SOURCE to RingSyncWorker.SOURCE_PRESENCE))
+            .setInitialDelay(delayMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .addTag(TAG)
+            .addTag(TAG_PRESENCE_FOLLOWUP)
+            .build()
+        WorkManager.getInstance(context)
+            .enqueueUniqueWork(PRESENCE_FOLLOWUP_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Drop any pending deferred presence follow-up once a sync has already succeeded. */
+    fun cancelPresenceFollowUp(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(PRESENCE_FOLLOWUP_NAME)
+        }
     }
 
     /** All sync work items (periodic + one-shot), for the UI to derive busy/status from. */

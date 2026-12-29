@@ -73,6 +73,10 @@ object SyncScorecard {
         return "error:$clean"
     }
 
+    fun cancelledOutcome(stopReason: Int): String =
+        if (stopReason > 0) errorOutcome("cancelled(stop=$stopReason)")
+        else errorOutcome("cancelled")
+
     fun isScreenOn(context: Context): Boolean = try {
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager?
         pm?.isInteractive ?: false
@@ -94,6 +98,9 @@ object SyncScorecard {
 
     fun updateHealthExported(context: Context, tsMs: Long, healthExported: String): Boolean =
         updateHealthExportedInFile(file(context), tsMs, healthExported)
+
+    fun updateOutcome(context: Context, tsMs: Long, outcome: String): Boolean =
+        updateOutcomeInFile(file(context), tsMs, outcome)
 
     fun formatRecent(context: Context, limit: Int = 30): String =
         formatEntries(readFromFile(file(context)), limit = limit)
@@ -138,6 +145,18 @@ object SyncScorecard {
         file: File,
         tsMs: Long,
         healthExported: String,
+    ): Boolean = updateEntryInFile(file, tsMs) { it.copy(healthExported = healthExported) }
+
+    internal fun updateOutcomeInFile(
+        file: File,
+        tsMs: Long,
+        outcome: String,
+    ): Boolean = updateEntryInFile(file, tsMs) { it.copy(outcome = outcome) }
+
+    private fun updateEntryInFile(
+        file: File,
+        tsMs: Long,
+        transform: (ScorecardEntry) -> ScorecardEntry,
     ): Boolean = synchronized(lock) {
         if (!file.exists()) return false
         try {
@@ -150,7 +169,7 @@ object SyncScorecard {
             }.toMutableList()
             val idx = entries.indexOfLast { it.tsMs == tsMs }
             if (idx < 0) return false
-            entries[idx] = entries[idx].copy(healthExported = healthExported)
+            entries[idx] = transform(entries[idx])
             val lines = entries.map { json.encodeToString(ScorecardEntry.serializer(), it) }
             writeLinesAtomicLocked(file, lines)
             true

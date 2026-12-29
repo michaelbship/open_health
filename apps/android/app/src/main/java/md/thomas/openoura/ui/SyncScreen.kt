@@ -1,12 +1,14 @@
 package md.thomas.openoura.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
@@ -39,6 +41,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import md.thomas.openoura.ble.BlePermissions
+import md.thomas.openoura.ble.CompanionSyncManager
 import md.thomas.openoura.ble.RingSync
 import md.thomas.openoura.ble.SyncScorecard
 import md.thomas.openoura.diag.Diagnostics
@@ -56,15 +59,77 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
     var key by remember { mutableStateOf(RingKeyStore.load(context) ?: "") }
     var showDiagnostics by remember { mutableStateOf(false) }
     var permissionNote by remember { mutableStateOf<String?>(null) }
+    val companionSupported = remember { CompanionSyncManager.isSupported(context) }
+    var companionAssociated by remember {
+        mutableStateOf(companionSupported && CompanionSyncManager.hasActiveAssociation(context))
+    }
+    var companionNote by remember { mutableStateOf<String?>(null) }
+    var companionRequesting by remember { mutableStateOf(false) }
+    var pendingCompanionRequest by remember { mutableStateOf(false) }
+
+    val companionChooserLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        companionRequesting = false
+        if (result.resultCode == Activity.RESULT_OK) {
+            companionAssociated = CompanionSyncManager.onAssociationActivityResult(context)
+            companionNote = if (companionAssociated) {
+                "Companion Device association active — presence wake enabled."
+            } else {
+                "Association approved — refreshing status."
+            }
+        } else {
+            companionAssociated = CompanionSyncManager.hasActiveAssociation(context)
+            companionNote = "Companion Device association was cancelled."
+        }
+    }
+
+    fun startCompanionAssociation() {
+        companionRequesting = true
+        companionNote = "Looking for your ring — keep it on its charger for the Android prompt…"
+        CompanionSyncManager.requestAssociation(
+            context = context,
+            onChooserReady = { intentSender ->
+                try {
+                    companionChooserLauncher.launch(
+                        IntentSenderRequest.Builder(intentSender).build()
+                    )
+                } catch (e: Exception) {
+                    companionRequesting = false
+                    companionNote = "Couldn't open Android companion prompt: ${e.message ?: e}"
+                }
+            },
+            onAssociated = { mac ->
+                companionRequesting = false
+                companionAssociated = CompanionSyncManager.hasActiveAssociation(context)
+                companionNote = if (mac != null) {
+                    "Companion Device active for $mac — presence wake enabled."
+                } else {
+                    "Companion Device active — presence wake enabled."
+                }
+            },
+            onFailure = { error ->
+                companionRequesting = false
+                companionAssociated = CompanionSyncManager.hasActiveAssociation(context)
+                companionNote = "Couldn't associate ring: $error"
+            },
+        )
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
+        val wantsCompanion = pendingCompanionRequest
+        pendingCompanionRequest = false
         // Only the Bluetooth grants gate the sync; a denied POST_NOTIFICATIONS just hides the
         // ongoing notification, so check the live grant state rather than the returned map.
         if (BlePermissions.granted(context)) {
             permissionNote = null
-            if (isValidRingKey(key)) ring.sync()
+            if (wantsCompanion) {
+                startCompanionAssociation()
+            } else if (isValidRingKey(key)) {
+                ring.sync()
+            }
         } else {
             permissionNote = BlePermissions.rationale()
         }
@@ -72,7 +137,12 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
 
     // A completed sync should refresh what is on screen behind this sheet.
     LaunchedEffect(ring.lastSummary) {
-        if (ring.lastSummary != null) onSynced()
+        if (ring.lastSummary != null) {
+            if (companionSupported) {
+                companionAssociated = CompanionSyncManager.hasActiveAssociation(context)
+            }
+            onSynced()
+        }
     }
 
     Sheet("Sync", onBack) {
@@ -142,6 +212,47 @@ fun SyncScreen(ring: RingSync, onBack: () -> Unit, onSynced: () -> Unit) {
                     ObsStat("newly inserted", "${report.inserted}")
                     ObsStat("next cursor", "${report.nextCursor}")
                 }
+            }
+
+            if (companionSupported) {
+                Rule("background wake")
+                ActionRow(
+                    when {
+                        companionRequesting -> "Waiting for ring prompt…"
+                        companionAssociated -> "Background wake active (Companion Device)"
+                        else -> "Enable background wake (Companion Device)"
+                    }
+                ) {
+                    if (companionRequesting) return@ActionRow
+                    if (companionAssociated) {
+                        CompanionSyncManager.ensureObservingPresence(context)
+                        companionAssociated = CompanionSyncManager.hasActiveAssociation(context)
+                        companionNote = if (companionAssociated) {
+                            "Companion Device presence observation refreshed."
+                        } else {
+                            "Companion Device association is no longer active — tap again to re-enable."
+                        }
+                    } else {
+                        val toRequest = syncPermissionsToRequest(context)
+                        if (toRequest.isNotEmpty()) {
+                            pendingCompanionRequest = true
+                            permissionLauncher.launch(toRequest)
+                        } else {
+                            startCompanionAssociation()
+                        }
+                    }
+                }
+                companionNote?.let {
+                    Text(it, fontFamily = Obs.mono, fontSize = 11.sp, color = colors.ink2)
+                }
+                Text(
+                    "Associates your ring with Android's Companion Device Manager so overnight " +
+                        "background syncs aren't deferred by Doze. Put your ring on its charger " +
+                        "for the one-time Android prompt.",
+                    fontFamily = Obs.prose,
+                    fontSize = 12.sp,
+                    color = colors.muted,
+                )
             }
 
             Rule("danger zone")
